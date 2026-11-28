@@ -42,8 +42,12 @@ import kz.kzsigner.core.ChipCaps
 import kz.kzsigner.core.ChipPrompt
 import kz.kzsigner.core.ChipSecurity
 import kz.kzsigner.core.ChipUnlock
+import kz.kzsigner.core.Connection
+import kz.kzsigner.core.Invite
 import kz.kzsigner.core.KeyInfo
 import kz.kzsigner.core.Nca
+import kz.kzsigner.core.Radio
+import kz.kzsigner.core.RadioLink
 import kz.kzsigner.core.Vault
 import kz.kzsigner.core.Visit
 import kz.kzsigner.ui.KzsignerTheme
@@ -88,6 +92,52 @@ private class SoftChip : Chip {
     }
 
     override fun problem(): String? = null
+}
+
+/**
+ * Bluetooth between the two phones, in memory: the lawyer's GATT server and the signer's client
+ * become two [RadioLink]s joined to each other. Each packet takes [ms], as a slow radio's would.
+ */
+private class Air(private val ms: Long) : Radios {
+    private var arrive: ((Connection) -> Unit)? = null
+    private var uuid: String? = null
+
+    override val hasAware = false
+    override val hasBluetooth = true
+
+    override fun host(invite: Invite, arrive: (Connection) -> Unit) {
+        this.arrive = arrive
+        uuid = invite.ble
+    }
+
+    override fun unhost() {
+        arrive = null
+        uuid = null
+    }
+
+    override suspend fun aware(aware: kz.kzsigner.core.Aware): Dialed = throw IllegalStateException()
+
+    override suspend fun bluetooth(uuid: String): Dialed {
+        check(uuid == this.uuid) { "no phone advertises $uuid" }
+        class End : Radio {
+            var to: RadioLink? = null
+            override fun send(packet: ByteArray): Boolean {
+                Thread.sleep(ms)
+                return to?.also { it.received(packet) } != null
+            }
+            override fun disconnect() {
+                to?.closed()
+                to = null
+            }
+        }
+        val (a, b) = End() to End()
+        val signer = RadioLink(a, 182u)
+        val lawyer = RadioLink(b, 182u)
+        a.to = lawyer
+        b.to = signer
+        arrive!!(lawyer.connection())
+        return Dialed(signer.connection(), Way.BLUETOOTH)
+    }
 }
 
 /**
@@ -208,6 +258,45 @@ class InPersonScreenshots {
         waitFor { (signer.visit as? Visit.Signed)?.document != null }
         shot("6-final-copy")
 
+        runBlocking {
+            lawyer.close()
+            signer.leave()
+        }
+    }
+
+    /** The same over Bluetooth (no shared network): slow, so the signer's phone shows progress. */
+    @Test
+    fun overBluetooth() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+        val (lv, lk) = phone("lawyer")
+        val (sv, sk) = phone("signer")
+        val air = Air(ms = 25)
+        val nowhere = { emptyList<String>() }
+        val lawyer = InPersonFlow(scope, Dispatchers.IO, Dispatchers.Main, { lv }, { nca }, nowhere, air)
+        val signer = InPersonFlow(scope, Dispatchers.IO, Dispatchers.Main, { sv }, { nca }, nowhere, air)
+        lawyer.paper = Paper("Lease-agreement.pdf", File(testdata, "pdf/plain.pdf").readBytes())
+        val camera: () -> Unit = { signer.scanned = lawyer.qr }
+        compose.setContent {
+            KzsignerTheme {
+                Row(
+                    Modifier.fillMaxSize().background(Color(0xFFF3F5F8)).padding(20.dp),
+                    horizontalArrangement = Arrangement.spacedBy(20.dp)
+                ) {
+                    Phone("Lawyer's phone") { MeetScreen(lk, { true }, lawyer, {}, {}) }
+                    Phone("Signer's phone") { VisitScreen(sk, { true }, signer, {}, {}, camera) }
+                }
+            }
+        }
+        compose.onNodeWithText("Sign and show the QR code").performClick()
+        waitFor { lawyer.qr != null }
+        compose.onNodeWithText("Open the camera").performClick()
+        waitFor { signer.via == Way.BLUETOOTH && (signer.progress ?: 0) > 0 }
+        shot("7-bluetooth-receiving")
+        waitFor { signer.visit is Visit.Sign && signer.reading != null }
+        compose.onNodeWithText("Sign").performClick()
+        waitFor { lawyer.desk is Desking.Deciding }
+        compose.onNodeWithText("Accept").performClick()
+        waitFor { signer.outcome?.accepted == true && lawyer.signers.size == 2 }
         runBlocking {
             lawyer.close()
             signer.leave()

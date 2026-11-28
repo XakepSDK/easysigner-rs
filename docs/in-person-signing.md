@@ -51,7 +51,7 @@ sequenceDiagram
 
 **Lawyer-specific bits:** the lawyer's app creates the Who signed page and the certification with the first signature, usually the lawyer's own, as the app does today. It unlocks the lawyer's key once per meeting (a key file asks for its password once; a hardware token may ask each time, to check).
 
-**Code:** `kzsigner::inperson` runs this flow over any connection (`Channel`); `pdf::prepare` and `pdf::Prepared::insert` split PDF signing into "prepare and hash" and "insert signature". The 18013-5 session and the transports live in the apps and are still to do. Format 1 signs with GOST 34.10-2015 keys only (256 or 512); GOST 2004 is only verified.
+**Code:** `kzsigner::inperson` runs this flow over any connection (`Channel`); `pdf::prepare` and `pdf::Prepared::insert` split PDF signing into "prepare and hash" and "insert signature". `inperson::session` is the 18013-5 session; `inperson::link` runs it over TCP (same Wi-Fi, hotspot, or a Wi-Fi Aware socket the app hands over) or over BLE in 18013-5's mdoc peripheral server mode (packets of up to 512 bytes, the first byte 0x01 while more follows, 0x00 on the last). The lawyer's phone listens on all at once; the signer's tries the network and Wi-Fi Aware together and falls back to BLE after about 6 s. The Android radios are in `Nearby.kt`; they are tested over in-memory links only, so check them on two real phones (see below). Format 1 signs with GOST 34.10-2015 keys only (256 or 512); GOST 2004 is only verified.
 
 ## Signer without internet
 
@@ -84,6 +84,14 @@ Connections aren't kept open. Each signer's app saves the state ("signed, waitin
 - NCA's checker on a file with a new signature field per signer after the certification.
 - Hardware token PIN prompts.
 - Field test: 5–10 signers, mixed Android and iPhone.
+
+Checking the radios on two Android phones (about 5 minutes; allow Nearby devices on both):
+
+1. Wi-Fi off on both, Bluetooth on: the signer's phone says "Connected over Bluetooth" and shows what it received; sign, accept, then finish and collect the copy.
+2. Wi-Fi on but not connected to any network, on two phones with Wi-Fi Aware (Settings shows it on most recent Pixels and Samsungs): signing connects in a few seconds without the Bluetooth line.
+3. Both on the same Wi-Fi: as before.
+4. Deny Nearby devices on the signer's phone: same Wi-Fi still works; without it, "Can't reach the other phone".
+5. Back out on the lawyer's phone while a signer reads over Bluetooth: the signer's phone says the connection was lost.
 
 Later: signing by link, NFC tap, offline signing.
 

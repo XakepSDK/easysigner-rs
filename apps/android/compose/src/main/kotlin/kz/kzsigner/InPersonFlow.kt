@@ -6,12 +6,17 @@ import androidx.compose.runtime.setValue
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kz.kzsigner.core.Arrival
 import kz.kzsigner.core.ChipPrompt
 import kz.kzsigner.core.Desk
@@ -25,6 +30,9 @@ import kz.kzsigner.core.Signed
 import kz.kzsigner.core.Turn
 import kz.kzsigner.core.Vault
 import kz.kzsigner.core.Visit
+import kz.kzsigner.core.Ways
+import kz.kzsigner.core.dial
+import kz.kzsigner.core.ways
 
 /** A PDF the lawyer chose to sign in person. */
 class Paper(val name: String, val bytes: ByteArray)
@@ -46,7 +54,8 @@ sealed interface Desking {
  * and shows one QR code per signer ([start], [decide], [finish]); a signer's phone scans it
  * ([join]) and signs there ([sign]). The core does the work; this keeps what the screens show.
  * [io] runs the core's blocking calls, [main] updates the state; [addresses]: this phone's
- * addresses on its networks, for the QR code.
+ * addresses on its networks, for the QR code; [radios]: the ways in besides them (Wi-Fi Aware,
+ * Bluetooth).
  */
 class InPersonFlow(
     private val scope: CoroutineScope,
@@ -54,7 +63,8 @@ class InPersonFlow(
     private val main: CoroutineContext,
     private val vault: () -> Vault?,
     private val nca: () -> Nca,
-    private val addresses: () -> List<String> = ::localAddresses
+    private val addresses: () -> List<String> = ::localAddresses,
+    private val radios: Radios = NoRadios
 ) {
     // ---- the lawyer's phone ----
 
@@ -120,16 +130,22 @@ class InPersonFlow(
         round = r
         serving = scope.launch(main) {
             while (true) {
-                val code = withContext(io) { m.invite(addresses()) }
+                val invite = withContext(io) { m.invite(addresses(), radios.hasAware, radios.hasBluetooth) }
                 if (r.closed) break
-                qr = code
+                radios.host(invite) { m.arrive(it) }
+                qr = invite.qr
                 desk = Desking.Showing
                 val turn = withContext(io) { m.wait(DeskScreen(r)) }
                 if (turn is Turn.Stopped || r.closed) break
                 last = turn
                 signers = withContext(io) { m.signers() }
             }
-        }.also { it.invokeOnCompletion { r.close() } }
+        }.also {
+            it.invokeOnCompletion {
+                r.close()
+                scope.launch(main) { if (round == null || round === r) radios.unhost() }
+            }
+        }
     }
 
     /** The core's calls about the signer at the phone; they come on its thread. */
@@ -167,6 +183,7 @@ class InPersonFlow(
     fun close() {
         round?.close()
         round = null
+        radios.unhost()
         meeting?.stop()
         serving?.cancel()
         serving = null
@@ -181,12 +198,24 @@ class InPersonFlow(
 
     // ---- a signer's phone ----
 
+    private suspend fun connect(code: String, w: Ways) = connectWith(radios, io, code, w)
+
     /** The visit to the lawyer's phone, once connected. */
     var guest by mutableStateOf<Guest?>(null)
         private set
 
     var visit by mutableStateOf<Visit?>(null)
         private set
+
+    /** How this phone reached the lawyer's, once it did. */
+    var via by mutableStateOf<Way?>(null)
+        private set
+
+    /** Over Bluetooth, bytes of the document received so far (it is slow there). */
+    var progress by mutableStateOf<Long?>(null)
+        private set
+
+    private var dialed: Dialed? = null
 
     /** The document to sign, read before signing. */
     var reading by mutableStateOf<kz.kzsigner.core.Reading?>(null)
@@ -210,14 +239,46 @@ class InPersonFlow(
         val v = vault() ?: throw MeetException.Failed("no key vault")
         leave()
         val mine = visits
-        val g = withContext(io) { v.visit(nca(), keyId, code, online) }
-        val what = g.visit()
-        val r = if (what is Visit.Sign) withContext(io) { g.read() } else null
+        val w = withContext(io) { ways(code) }
+        val d = connect(code, w)
+        if (mine != visits) {
+            d.release()
+            return
+        }
+        dialed = d
+        via = d.way
+        val (g, what, r) = try {
+            coroutineScope {
+                val watch = if (d.way == Way.BLUETOOTH) {
+                    launch(main) {
+                        while (true) {
+                            if (mine == visits) progress = d.connection.receivedBytes()?.toLong()
+                            delay(300)
+                        }
+                    }
+                } else {
+                    null
+                }
+                try {
+                    val g = withContext(io) { v.visit(nca(), keyId, code, online, d.connection) }
+                    val what = g.visit()
+                    val r = if (what is Visit.Sign) withContext(io) { g.read() } else null
+                    Triple(g, what, r)
+                } finally {
+                    watch?.cancel()
+                }
+            }
+        } catch (e: Exception) {
+            if (mine == visits) leave() else d.release()
+            throw e
+        }
         if (mine != visits) {
             // left (or scanned again) meanwhile
             g.cancel()
+            d.release()
             return
         }
+        progress = null
         if (what is Visit.Sign) {
             host = what.lawyer
             title = what.title
@@ -248,10 +309,73 @@ class InPersonFlow(
         visits++
         guest?.cancel()
         guest = null
+        dialed?.release()
+        dialed = null
+        via = null
+        progress = null
         visit = null
         reading = null
         outcome = null
     }
+}
+
+/** How long the network and Wi-Fi Aware may take before Bluetooth is tried. */
+private const val FAST_MS = 6_000L
+
+/** How long finding and connecting to the lawyer's phone over Bluetooth may take. */
+private const val BLUETOOTH_MS = 20_000L
+
+/**
+ * Connects to the phone that showed [code]: over the network and Wi-Fi Aware at once (the first
+ * to connect), else over Bluetooth. Throws [MeetException.Unreachable].
+ */
+private suspend fun InPersonFlow.connectWith(radios: Radios, io: CoroutineContext, code: String, w: Ways): Dialed {
+    val fast = buildList<suspend () -> Dialed> {
+        if (w.tcp) add { withContext(io) { Dialed(dial(code), Way.WIFI) } }
+        val a = w.aware
+        if (a != null && radios.hasAware) add { radios.aware(a) }
+    }
+    firstOf(fast, FAST_MS)?.let { return it }
+    val b = w.ble
+    if (b != null && radios.hasBluetooth) firstOf(listOf { radios.bluetooth(b) }, BLUETOOTH_MS)?.let { return it }
+    throw MeetException.Unreachable()
+}
+
+/**
+ * Runs [attempts] at once: the first to connect, within [ms]; the others are cut (also one that
+ * connects later). Null when none did.
+ */
+suspend fun firstOf(attempts: List<suspend () -> Dialed>, ms: Long): Dialed? = coroutineScope {
+    if (attempts.isEmpty()) return@coroutineScope null
+    val results = Channel<Dialed?>(Channel.UNLIMITED)
+    val jobs = attempts.map { a ->
+        launch {
+            val d = try {
+                a()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
+            if (results.trySend(d).isFailure) d?.release()
+        }
+    }
+    val winner = withTimeoutOrNull(ms) {
+        var w: Dialed? = null
+        for (i in attempts.indices) {
+            w = results.receive() ?: continue
+            break
+        }
+        w
+    }
+    results.close()
+    jobs.forEach { it.cancel() }
+    while (true) {
+        val r = results.tryReceive()
+        if (!r.isSuccess) break
+        r.getOrNull()?.let { if (it !== winner) it.release() }
+    }
+    winner
 }
 
 /** This phone's IPv4 addresses on its Wi-Fi and hotspot networks (not mobile data). */

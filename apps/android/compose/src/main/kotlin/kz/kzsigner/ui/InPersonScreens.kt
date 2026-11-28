@@ -62,6 +62,7 @@ import kz.kzsigner.AppModel
 import kz.kzsigner.Desking
 import kz.kzsigner.InPersonFlow
 import kz.kzsigner.R
+import kz.kzsigner.Way
 import kz.kzsigner.core.ChipPrompt
 import kz.kzsigner.core.KeyInfo
 import kz.kzsigner.core.MeetException
@@ -71,6 +72,13 @@ import kz.kzsigner.core.Signed
 import kz.kzsigner.core.Turn
 import kz.kzsigner.core.Unlock
 import kz.kzsigner.core.Visit
+
+/** 1234567 bytes → "1.2 MB", 12345 → "12 KB". */
+private fun megabytes(bytes: Long): String = if (bytes < 1_000_000) {
+    "${bytes / 1000} KB"
+} else {
+    String.format(java.util.Locale.ROOT, "%.1f MB", bytes / 1_000_000.0)
+}
 
 /** Signing in person: the lawyer's side (the document here) or a signer's (scan a QR code). */
 @Composable
@@ -499,7 +507,7 @@ fun VisitScreen(
     val visit = flow.visit
     val outcome = flow.outcome
     when {
-        visit == null -> VisitScan(connecting, trouble, onBack, scan)
+        visit == null -> VisitScan(connecting, flow.via, flow.progress, trouble, onBack, scan)
 
         outcome != null -> {
             val host = displayName(flow.host.orEmpty())
@@ -561,7 +569,7 @@ fun VisitScreen(
 }
 
 @Composable
-private fun VisitScan(connecting: Boolean, trouble: MeetException?, onBack: () -> Unit, scan: () -> Unit) {
+private fun VisitScan(connecting: Boolean, via: Way?, progress: Long?, trouble: MeetException?, onBack: () -> Unit, scan: () -> Unit) {
     Screen(onBack, buttons = { MainButton(stringResource(R.string.visit_scan), scan, busy = connecting) }) {
         Title(stringResource(R.string.visit_scan_title))
         Body(stringResource(R.string.visit_scan_body))
@@ -576,7 +584,18 @@ private fun VisitScan(connecting: Boolean, trouble: MeetException?, onBack: () -
                 Icon(painterResource(R.drawable.ic_pen), null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(56.dp))
             }
         }
-        if (connecting) Waiting(stringResource(R.string.visit_connecting))
+        if (connecting) {
+            when (via) {
+                Way.BLUETOOTH -> {
+                    Waiting(stringResource(R.string.visit_bluetooth))
+                    progress?.let { Small(stringResource(R.string.visit_received, megabytes(it))) }
+                }
+
+                null -> Waiting(stringResource(R.string.visit_connecting))
+
+                else -> Waiting(stringResource(R.string.visit_receiving))
+            }
+        }
         when (trouble) {
             null -> InfoNotice(stringResource(R.string.in_person_wifi))
             is MeetException.NotAnInvitation -> WarnNotice(stringResource(R.string.visit_not_invitation), null)

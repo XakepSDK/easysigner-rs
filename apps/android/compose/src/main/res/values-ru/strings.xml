@@ -232,7 +232,7 @@
     <string name="in_person_host_body">Выберите PDF и покажите QR-код. Каждый сканирует его и подписывает на своем телефоне.</string>
     <string name="in_person_join">Сканировать QR-код</string>
     <string name="in_person_join_body">Подписать документ, который на чужом телефоне.</string>
-    <string name="in_person_wifi">Оба телефона должны быть в одной сети Wi-Fi, или один телефон раздает точку доступа другому.</string>
+    <string name="in_person_wifi">Лучше всего в одной сети Wi-Fi или на точке доступа одного из телефонов. Без нее телефоны соединятся напрямую по Wi-Fi Aware или Bluetooth: разрешите доступ к устройствам поблизости, когда приложение спросит.</string>
     <string name="meet_start_title">Подписать вместе?</string>
     <string name="meet_start">Подписать и показать QR-код</string>
     <string name="meet_qr_title">Сканируйте, чтобы подписать</string>
@@ -258,8 +258,11 @@
     <string name="visit_scan_body">Наведите камеру на QR-код на телефоне с документом.</string>
     <string name="visit_scan">Открыть камеру</string>
     <string name="visit_connecting">Подключение к другому телефону…</string>
+    <string name="visit_receiving">Соединено. Получаем документ…</string>
+    <string name="visit_received">Получено %1$s</string>
+    <string name="visit_bluetooth">Соединено по Bluetooth. Это медленно: большой документ идет около минуты.</string>
     <string name="visit_not_invitation">Этот QR-код не приглашение на подписание от kzsigner.</string>
-    <string name="visit_unreachable">Не удается связаться с другим телефоном. Оба телефона должны быть в одной сети Wi-Fi или на точке доступа одного из них.</string>
+    <string name="visit_unreachable">Не удается связаться с другим телефоном. Подключите оба телефона к одной сети Wi-Fi или включите Bluetooth на обоих.</string>
     <string name="visit_lost">Связь с другим телефоном потеряна: %1$s</string>
     <string name="visit_asks">%1$s просит вас подписать</string>
     <string name="visit_number">Подпись %1$d</string>

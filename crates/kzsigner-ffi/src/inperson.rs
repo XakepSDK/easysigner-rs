@@ -3,16 +3,19 @@
 //! [`Guest`]. The QR, the encrypted session and the signing itself are the core's
 //! (`kzsigner::inperson`); this is the app's view of them, in facts and codes.
 //!
-//! The phones talk over TCP on the same network: the same Wi-Fi, or the lawyer's hotspot.
+//! The phones talk over a [`Connection`]: TCP on the same network (the same Wi-Fi, or the
+//! lawyer's hotspot), a Wi-Fi Aware socket the app opened, or Bluetooth LE through a
+//! [`RadioLink`]. The lawyer's phone takes a signer from any of them, one at a time.
 
-use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 
 use kzsigner::cert::{Cert, get, rdns};
 use kzsigner::env::Env;
 use kzsigner::i18n::Lang;
-use kzsigner::inperson::session::{self, Door, Engagement, Hint, Invitation};
+use kzsigner::inperson::link::{self, Conn, Cutter, Feed, Link};
+use kzsigner::inperson::session::{self, Door, Engagement, Hint, Invitation, uuid_text};
 use kzsigner::inperson::{Lawyer, Offer, Served, Signer};
 use kzsigner::pdf::whosigned::WhoSigned;
 use std::time::Duration;
@@ -93,11 +96,51 @@ pub struct Meeting {
     nca: Arc<Nca>,
     lawyer: Mutex<Lawyer>,
     name: String,
-    door: Door,
+    door: Arc<Door>,
     next: Mutex<Option<Invitation>>,
+    /// Phones that connected, from every way in, waiting their turn.
+    arrivals: Mutex<Receiver<Box<dyn Conn>>>,
+    door_bell: SyncSender<Box<dyn Conn>>,
     /// The signer's connection now, to cut it on [`Meeting::stop`].
-    current: Mutex<Option<TcpStream>>,
+    current: Mutex<Option<Cutter>>,
     stopped: AtomicBool,
+}
+
+impl Drop for Meeting {
+    fn drop(&mut self) {
+        // ends the network's way in
+        self.door.stopper().store(true, Ordering::SeqCst);
+    }
+}
+
+/// How many connections may wait their turn; more are turned away.
+const WAITING: usize = 8;
+
+/// A new QR code and the ways in it that the app opens.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct Invite {
+    pub qr: String,
+    /// The TCP port the phone waits on (Wi-Fi Aware links connect to it too).
+    pub port: u16,
+    pub aware: Option<Aware>,
+    /// The Bluetooth service UUID to advertise, as text.
+    pub ble: Option<String>,
+}
+
+/// A QR code's Wi-Fi Aware link: its instance id (the service's match filter) and passphrase.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct Aware {
+    pub id: String,
+    pub passphrase: String,
+}
+
+/// The ways to reach the phone that showed a QR code, as a signer's app reads them.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct Ways {
+    /// It has addresses on a network: [`dial`] them.
+    pub tcp: bool,
+    pub aware: Option<Aware>,
+    pub ble: Option<String>,
 }
 
 #[uniffi::export]
@@ -146,13 +189,26 @@ impl Vault {
                     failed(e)
                 }
             })?;
-        let door = Door::open().map_err(failed)?;
+        let door = Arc::new(Door::open().map_err(failed)?);
+        let (door_bell, arrivals) = sync_channel::<Box<dyn Conn>>(WAITING);
+        let bell = door_bell.clone();
+        let d = door.clone();
+        // the network's way in: its connections wait with the others; ends on stop
+        std::thread::spawn(move || {
+            while let Ok(Some((s, _))) = d.wait() {
+                if let Err(TrySendError::Disconnected(_)) = bell.try_send(Box::new(s)) {
+                    break;
+                }
+            }
+        });
         Ok(Arc::new(Meeting {
             nca,
             lawyer: Mutex::new(lawyer),
             name,
             door,
             next: Mutex::new(None),
+            arrivals: Mutex::new(arrivals),
+            door_bell,
             current: Mutex::new(None),
             stopped: AtomicBool::new(false),
         }))
@@ -161,11 +217,20 @@ impl Vault {
 
 #[uniffi::export]
 impl Meeting {
-    /// A new QR code for the next signer: a new one-time key, and this phone's `addresses` on
-    /// its networks (Wi-Fi, hotspot), as the app found them.
-    pub fn invite(&self, addresses: Vec<String>) -> Result<String, MeetError> {
+    /// A new QR code for the next signer: a new one-time key, this phone's `addresses` on its
+    /// networks (Wi-Fi, hotspot) as the app found them, and, when the app can open them, a
+    /// Wi-Fi Aware link (`aware`) and Bluetooth (`ble`).
+    pub fn invite(
+        &self,
+        addresses: Vec<String>,
+        aware: bool,
+        ble: bool,
+    ) -> Result<Invite, MeetError> {
+        let failed = |e: kzsigner::Error| MeetError::Failed {
+            detail: e.to_string(),
+        };
         let port = self.door.port();
-        let hints = addresses
+        let mut hints: Vec<Hint> = addresses
             .iter()
             .map(|a| {
                 if a.contains(':') {
@@ -175,12 +240,36 @@ impl Meeting {
                 }
             })
             .collect();
-        let inv = Invitation::new(hints).map_err(|e| MeetError::Failed {
-            detail: e.to_string(),
-        })?;
-        let qr = inv.engagement.qr();
+        if aware {
+            hints.push(Hint::new_aware().map_err(failed)?);
+        }
+        if ble {
+            hints.push(Hint::new_ble().map_err(failed)?);
+        }
+        let inv = Invitation::new(hints).map_err(failed)?;
+        let invite = Invite {
+            qr: inv.engagement.qr(),
+            port,
+            aware: aware_of(&inv.engagement),
+            ble: inv.engagement.ble().map(|u| uuid_text(&u)),
+        };
         *self.next.lock().unwrap() = Some(inv);
-        Ok(qr)
+        Ok(invite)
+    }
+
+    /// A phone connected another way than the network (Bluetooth): it waits its turn as the
+    /// network's do. Turned away (closed) when too many wait, or the meeting stopped.
+    pub fn arrive(&self, connection: Arc<Connection>) {
+        let Some(c) = connection.take() else { return };
+        if self.stopped.load(Ordering::SeqCst) {
+            c.cutter().cut();
+            return;
+        }
+        if let Err(TrySendError::Full(c) | TrySendError::Disconnected(c)) =
+            self.door_bell.try_send(c)
+        {
+            c.cutter().cut();
+        }
     }
 
     /// Waits for a signer to scan the QR from [`Meeting::invite`] and serves them to the end of
@@ -189,18 +278,25 @@ impl Meeting {
     /// dropped, and the QR keeps waiting for its signer. While a signer is served, the document
     /// is held: [`Meeting::finish`] and [`Meeting::signers`] wait for the turn to end.
     pub fn wait(&self, desk: Arc<dyn Desk>) -> Turn {
+        let arrivals = self.arrivals.lock().unwrap();
         loop {
-            let stream = match self.door.wait() {
-                Ok(Some((s, _))) => s,
-                Ok(None) => return Turn::Stopped,
-                Err(e) => return Turn::Refused { why: e.to_string() },
+            if self.stopped.load(Ordering::SeqCst) {
+                return Turn::Stopped;
+            }
+            let stream = match arrivals.recv_timeout(Duration::from_millis(100)) {
+                Ok(s) => s,
+                Err(_) => continue,
             };
             let Some(inv) = self.next.lock().unwrap().clone() else {
+                stream.cutter().cut();
                 return Turn::Refused {
                     why: "no QR code shown".into(),
                 };
             };
-            *self.current.lock().unwrap() = stream.try_clone().ok();
+            *self.current.lock().unwrap() = Some(stream.cutter());
+            if self.stopped.load(Ordering::SeqCst) {
+                stream.cutter().cut();
+            }
             let r = self.serve(&inv, stream, &desk);
             self.current.lock().unwrap().take();
             if self.stopped.load(Ordering::SeqCst) {
@@ -219,8 +315,8 @@ impl Meeting {
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         self.door.stopper().store(true, Ordering::SeqCst);
-        if let Some(s) = self.current.lock().unwrap().as_ref() {
-            let _ = s.shutdown(Shutdown::Both);
+        if let Some(c) = self.current.lock().unwrap().as_ref() {
+            c.cut();
         }
     }
 
@@ -271,10 +367,14 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 
 impl Meeting {
     /// One connection; None when it was not the signer this QR code was shown to.
-    fn serve(&self, inv: &Invitation, stream: TcpStream, desk: &Arc<dyn Desk>) -> Option<Turn> {
-        stream.set_read_timeout(Some(HANDSHAKE)).ok()?;
-        let clock = stream.try_clone().ok()?;
-        let mut ch = inv.accept(stream).ok()?;
+    fn serve(&self, inv: &Invitation, stream: Box<dyn Conn>, desk: &Arc<dyn Desk>) -> Option<Turn> {
+        stream.set_timeout(Some(HANDSHAKE)).ok()?;
+        let clock = stream.timer();
+        let cut = stream.cutter();
+        let Ok(mut ch) = inv.accept(stream) else {
+            cut.cut();
+            return None;
+        };
         let env = self.nca.engine.env();
         let mut proven = false;
         let mut lawyer = self.lawyer.lock().unwrap();
@@ -285,7 +385,7 @@ impl Meeting {
                 // the certificate came in the session: this is the phone that scanned, and
                 // the QR code is used up
                 proven = true;
-                clock.set_read_timeout(None).ok();
+                clock.set(None);
                 self.next.lock().unwrap().take();
                 desk.arrived(Person {
                     name: name.to_string(),
@@ -309,6 +409,8 @@ impl Meeting {
             },
         );
         drop(lawyer);
+        drop(ch);
+        cut.cut();
         if !proven {
             return None;
         }
@@ -384,7 +486,7 @@ pub struct Guest {
     relayed: Option<Env>,
     visit: Visit,
     key_id: String,
-    stream: Option<TcpStream>,
+    cut: Cutter,
 }
 
 fn lost(e: kzsigner::Error) -> MeetError {
@@ -393,28 +495,38 @@ fn lost(e: kzsigner::Error) -> MeetError {
 
 #[uniffi::export]
 impl Vault {
-    /// Scans in: connects to the lawyer's phone that showed `qr` and sends key `key_id`'s
-    /// certificate (no prompt). `online`: this phone has internet; without it, NCA is reached
-    /// through the lawyer's phone. Blocks.
+    /// Scans in: over `connection` (to the lawyer's phone that showed `qr`: [`dial`], a
+    /// Wi-Fi Aware socket, or a [`RadioLink`]) sends key `key_id`'s certificate (no prompt).
+    /// `online`: this phone has internet; without it, NCA is reached through the lawyer's
+    /// phone. Blocks.
     pub fn visit(
         &self,
         nca: Arc<Nca>,
         key_id: String,
         qr: String,
         online: bool,
+        connection: Arc<Connection>,
     ) -> Result<Arc<Guest>, MeetError> {
         let cert = self.cert_of(&key_id).map_err(|e| MeetError::Failed {
             detail: e.to_string(),
         })?;
         let e = Engagement::parse(&qr).map_err(|_| MeetError::NotAnInvitation)?;
-        let ch = session::join_tcp(&e).map_err(|_| MeetError::Unreachable)?;
-        let stream = ch.stream().try_clone().ok();
+        let conn = connection.take().ok_or(MeetError::Unreachable)?;
+        let cut = conn.cutter();
+        let ch = session::join(&e, conn).map_err(|_| {
+            cut.cut();
+            MeetError::Unreachable
+        })?;
         let mut signer = Signer::new(Box::new(ch), cert);
         let relayed = (!online).then(|| {
             Env::new(kzsigner::trust::trust_store(nca.extra_trust.clone())).with_net(signer.relay())
         });
         let env = relayed.as_ref().unwrap_or(nca.engine.env());
-        let visit = match signer.start(env, Some(&nca.ocsp)).map_err(lost)? {
+        let started = signer.start(env, Some(&nca.ocsp)).map_err(|e| {
+            cut.cut();
+            lost(e)
+        })?;
+        let visit = match started {
             Offer::Sign(r) => Visit::Sign {
                 title: r.title,
                 lawyer: r.lawyer_name,
@@ -432,7 +544,7 @@ impl Vault {
             relayed,
             visit,
             key_id,
-            stream,
+            cut,
         }))
     }
 
@@ -514,9 +626,146 @@ impl Guest {
         if let Ok(mut s) = self.signer.try_lock() {
             s.cancel();
         }
-        if let Some(s) = &self.stream {
-            let _ = s.shutdown(Shutdown::Both);
-        }
+        self.cut.cut();
+    }
+}
+
+impl Drop for Guest {
+    fn drop(&mut self) {
+        self.cut.cut();
+    }
+}
+
+fn aware_of(e: &Engagement) -> Option<Aware> {
+    e.aware().map(|id| Aware {
+        id: id.to_string(),
+        passphrase: e.aware_passphrase(),
+    })
+}
+
+/// The ways to reach the phone that showed `qr`.
+#[uniffi::export]
+pub fn ways(qr: String) -> Result<Ways, MeetError> {
+    let e = Engagement::parse(&qr).map_err(|_| MeetError::NotAnInvitation)?;
+    Ok(Ways {
+        tcp: e.has_tcp(),
+        aware: aware_of(&e),
+        ble: e.ble().map(|u| uuid_text(&u)),
+    })
+}
+
+/// Connects to the lawyer's phone that showed `qr` over the network: the first of its
+/// addresses that answers. Nothing is sent yet. Blocks (up to some seconds an address).
+#[uniffi::export]
+pub fn dial(qr: String) -> Result<Arc<Connection>, MeetError> {
+    let e = Engagement::parse(&qr).map_err(|_| MeetError::NotAnInvitation)?;
+    let s = session::dial(&e).map_err(|_| MeetError::Unreachable)?;
+    Ok(Connection::new(Box::new(s), None))
+}
+
+/// A connection between the two phones, before the session: given once to
+/// [`Vault::visit`] or [`Meeting::arrive`].
+#[derive(uniffi::Object)]
+pub struct Connection {
+    conn: Mutex<Option<Box<dyn Conn>>>,
+    cut: Cutter,
+    feed: Option<Feed>,
+}
+
+impl Connection {
+    fn new(conn: Box<dyn Conn>, feed: Option<Feed>) -> Arc<Connection> {
+        Arc::new(Connection {
+            cut: conn.cutter(),
+            conn: Mutex::new(Some(conn)),
+            feed,
+        })
+    }
+
+    fn take(&self) -> Option<Box<dyn Conn>> {
+        self.conn.lock().unwrap().take()
+    }
+}
+
+#[uniffi::export]
+impl Connection {
+    /// A connected TCP socket the app made (over Wi-Fi Aware): its file descriptor, which
+    /// this now owns and closes.
+    #[cfg(unix)]
+    #[uniffi::constructor]
+    pub fn from_fd(fd: i32) -> Arc<Connection> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: the app hands over a connected socket it detached and no longer uses
+        let s = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+        s.set_nodelay(true).ok();
+        Connection::new(Box::new(s), None)
+    }
+
+    /// Bytes received so far, over Bluetooth (for progress); None over the network.
+    pub fn received_bytes(&self) -> Option<u64> {
+        self.feed.as_ref().map(Feed::received_bytes)
+    }
+
+    /// Cuts it, whoever has it now.
+    pub fn cut(&self) {
+        self.cut.cut();
+        drop(self.take());
+    }
+}
+
+/// Sends a Bluetooth link's packets: the app's GATT client or server.
+#[uniffi::export(with_foreign)]
+pub trait Radio: Send + Sync {
+    /// Sends one packet (a write to Client2Server, or a Server2Client notification) and
+    /// waits until the radio took it; false when the connection is gone.
+    fn send(&self, packet: Vec<u8>) -> bool;
+    /// Ends the connection.
+    fn disconnect(&self);
+}
+
+struct RadioOf(Arc<dyn Radio>);
+
+impl link::Radio for RadioOf {
+    fn send(&self, packet: &[u8]) -> bool {
+        self.0.send(packet.to_vec())
+    }
+    fn close(&self) {
+        self.0.disconnect()
+    }
+}
+
+/// One Bluetooth connection, as ISO/IEC 18013-5 runs it (see `kzsigner::inperson::link`):
+/// the app passes on the packets that arrive, and gives [`RadioLink::connection`] to
+/// [`Vault::visit`] or [`Meeting::arrive`].
+#[derive(uniffi::Object)]
+pub struct RadioLink {
+    feed: Feed,
+    connection: Arc<Connection>,
+}
+
+#[uniffi::export]
+impl RadioLink {
+    /// Over `radio`, in packets of up to `packet` bytes (the MTU less 3).
+    #[uniffi::constructor]
+    pub fn new(radio: Arc<dyn Radio>, packet: u32) -> Arc<RadioLink> {
+        let (l, feed) = Link::new(Arc::new(RadioOf(radio)), packet as usize);
+        Arc::new(RadioLink {
+            connection: Connection::new(Box::new(l), Some(feed.clone())),
+            feed,
+        })
+    }
+
+    /// A packet came (a Client2Server write, or a Server2Client notification).
+    pub fn received(&self, packet: Vec<u8>) {
+        self.feed.received(&packet)
+    }
+
+    /// The other phone disconnected.
+    pub fn closed(&self) {
+        self.feed.closed()
+    }
+
+    pub fn connection(&self) -> Arc<Connection> {
+        self.connection.clone()
     }
 }
 

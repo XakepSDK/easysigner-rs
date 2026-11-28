@@ -3,7 +3,8 @@
 //! lawyer accepts or rejects the signature by name and IIN. See docs/in-person-signing.md.
 //!
 //! The connection: [`session`] has the QR code's one-time key and the ISO/IEC 18013-5 session
-//! encryption, over TCP on the same Wi-Fi (or one phone's hotspot); the rest of this module runs
+//! encryption, over any of [`link`]'s connections (TCP on the same Wi-Fi or one phone's hotspot,
+//! Wi-Fi Aware, Bluetooth LE); the rest of this module runs
 //! over any [`Channel`]. [`pipe`] is an in-memory one, for tests.
 //!
 //! Strictly one signer at a time: the lawyer's app prepares the next revision of the PDF for
@@ -13,6 +14,7 @@
 //! timestamp's hash of the signature), so the lawyer can only pass them on or drop them.
 
 mod lawyer;
+pub mod link;
 pub mod session;
 mod signer;
 mod wire;
