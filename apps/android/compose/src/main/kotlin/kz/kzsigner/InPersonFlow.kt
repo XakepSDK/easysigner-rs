@@ -9,6 +9,7 @@ import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -198,7 +199,7 @@ class InPersonFlow(
 
     // ---- a signer's phone ----
 
-    private suspend fun connect(code: String, w: Ways) = connectWith(radios, io, code, w)
+    private suspend fun connect(code: String, w: Ways) = connectWith(radios, code, w)
 
     /** The visit to the lawyer's phone, once connected. */
     var guest by mutableStateOf<Guest?>(null)
@@ -329,9 +330,9 @@ private const val BLUETOOTH_MS = 20_000L
  * Connects to the phone that showed [code]: over the network and Wi-Fi Aware at once (the first
  * to connect), else over Bluetooth. Throws [MeetException.Unreachable].
  */
-private suspend fun InPersonFlow.connectWith(radios: Radios, io: CoroutineContext, code: String, w: Ways): Dialed {
+private suspend fun connectWith(radios: Radios, code: String, w: Ways): Dialed {
     val fast = buildList<suspend () -> Dialed> {
-        if (w.tcp) add { withContext(io) { Dialed(dial(code), Way.WIFI) } }
+        if (w.tcp) add { dialDetached(code) }
         val a = w.aware
         if (a != null && radios.hasAware) add { radios.aware(a) }
     }
@@ -339,6 +340,30 @@ private suspend fun InPersonFlow.connectWith(radios: Radios, io: CoroutineContex
     val b = w.ble
     if (b != null && radios.hasBluetooth) firstOf(listOf { radios.bluetooth(b) }, BLUETOOTH_MS)?.let { return it }
     throw MeetException.Unreachable()
+}
+
+/**
+ * [dial] on a thread of its own: it blocks for seconds and can't be interrupted, so a caller
+ * that stops waiting goes on at once, and a connection that comes after is cut.
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+private suspend fun dialDetached(code: String): Dialed {
+    val result = CompletableDeferred<Dialed>()
+    Thread {
+        try {
+            val d = Dialed(dial(code), Way.WIFI)
+            if (!result.complete(d)) d.release()
+        } catch (e: Exception) {
+            result.completeExceptionally(e)
+        }
+    }.start()
+    try {
+        return result.await()
+    } catch (e: CancellationException) {
+        // it may have come just now
+        if (!result.completeExceptionally(e) && !result.isCancelled) runCatching { result.getCompleted().release() }
+        throw e
+    }
 }
 
 /**

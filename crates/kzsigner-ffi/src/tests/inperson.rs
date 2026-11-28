@@ -331,6 +331,14 @@ fn strangers_dont_use_up_the_qr_code() {
     s.write_all(&[0, 0, 0, 40]).unwrap();
     s.write_all(&[7; 40]).unwrap();
     drop(s);
+    // and strangers who connect and say nothing, over the network and Bluetooth: they don't
+    // hold up the signer who scanned (each is checked on its own, and dropped after 10 s)
+    let silent: Vec<_> = (0..3)
+        .map(|_| std::net::TcpStream::connect(("127.0.0.1", port)).unwrap())
+        .collect();
+    let (quiet, theirs) = radio_pair(20);
+    m.arrive(theirs.connection());
+    let started = std::time::Instant::now();
     // the signer who scanned
     // a stranger over Bluetooth who connects and goes
     let (_, theirs) = radio_pair(20);
@@ -343,6 +351,8 @@ fn strangers_dont_use_up_the_qr_code() {
     let o = v.sign_visit(g, None, sign_prompt(), "en".into()).unwrap();
     assert!(o.accepted);
     assert!(matches!(h.join().unwrap(), Turn::Signed { .. }));
+    assert!(started.elapsed() < std::time::Duration::from_secs(8));
+    drop((silent, quiet));
 }
 
 /// Over Bluetooth, the signer's phone dials nothing: its link goes to the lawyer's.

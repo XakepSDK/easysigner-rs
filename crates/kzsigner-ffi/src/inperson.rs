@@ -7,16 +7,17 @@
 //! lawyer's hotspot), a Wi-Fi Aware socket the app opened, or Bluetooth LE through a
 //! [`RadioLink`]. The lawyer's phone takes a signer from any of them, one at a time.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 
 use kzsigner::cert::{Cert, get, rdns};
 use kzsigner::env::Env;
 use kzsigner::i18n::Lang;
 use kzsigner::inperson::link::{self, Conn, Cutter, Feed, Link};
+use kzsigner::inperson::session::Secure;
 use kzsigner::inperson::session::{self, Door, Engagement, Hint, Invitation, uuid_text};
-use kzsigner::inperson::{Lawyer, Offer, Served, Signer};
+use kzsigner::inperson::{Channel, Lawyer, Offer, Served, Signer};
 use kzsigner::pdf::whosigned::WhoSigned;
 use std::time::Duration;
 
@@ -97,24 +98,121 @@ pub struct Meeting {
     lawyer: Mutex<Lawyer>,
     name: String,
     door: Arc<Door>,
-    next: Mutex<Option<Invitation>>,
-    /// Phones that connected, from every way in, waiting their turn.
-    arrivals: Mutex<Receiver<Box<dyn Conn>>>,
-    door_bell: SyncSender<Box<dyn Conn>>,
+    gate: Arc<Gate>,
+    /// Phones that proved they scanned the QR code shown, waiting their turn.
+    arrivals: Mutex<Receiver<Ready>>,
     /// The signer's connection now, to cut it on [`Meeting::stop`].
     current: Mutex<Option<Cutter>>,
-    stopped: AtomicBool,
 }
 
 impl Drop for Meeting {
     fn drop(&mut self) {
         // ends the network's way in
         self.door.stopper().store(true, Ordering::SeqCst);
+        self.gate.stopped.store(true, Ordering::SeqCst);
     }
 }
 
-/// How many connections may wait their turn; more are turned away.
-const WAITING: usize = 8;
+/// Where every phone that connects, by any way in, proves it scanned the QR code shown (its
+/// key, then its first message in the session) before it gets a turn: each on its own thread,
+/// within [`HANDSHAKE`] in all, so strangers on the network or nearby (who can't) neither hold
+/// up the signer who scanned nor use up the QR code.
+struct Gate {
+    next: Mutex<Option<Arc<Invitation>>>,
+    proven: SyncSender<Ready>,
+    /// Connections being checked now.
+    checking: AtomicUsize,
+    stopped: AtomicBool,
+}
+
+/// How many connections are checked at once; more are turned away until some are done.
+const CHECKING: usize = 32;
+
+/// A phone that proved it scanned `inv`: its session, and the first message in it.
+struct Ready {
+    ch: Replay,
+    cut: Cutter,
+    inv: Arc<Invitation>,
+}
+
+/// A session whose first message was read already (to prove the phone): it comes again first.
+struct Replay {
+    first: Option<Vec<u8>>,
+    inner: Secure<Box<dyn Conn>>,
+}
+
+impl Channel for Replay {
+    fn send(&mut self, msg: &[u8]) -> kzsigner::Result<()> {
+        self.inner.send(msg)
+    }
+    fn recv(&mut self) -> kzsigner::Result<Vec<u8>> {
+        match self.first.take() {
+            Some(m) => Ok(m),
+            None => self.inner.recv(),
+        }
+    }
+    fn transcript(&self) -> [u8; 32] {
+        self.inner.transcript()
+    }
+}
+
+impl Gate {
+    /// Checks `conn` on a thread of its own; a phone that proves itself waits its turn.
+    fn check(self: &Arc<Gate>, conn: Box<dyn Conn>) {
+        let cut = conn.cutter();
+        let inv = self.next.lock().unwrap().clone();
+        let Some(inv) = inv else {
+            // no QR code shown (a signer's turn): nobody can prove anything now
+            cut.cut();
+            return;
+        };
+        if self.stopped.load(Ordering::SeqCst)
+            || self.checking.fetch_add(1, Ordering::SeqCst) >= CHECKING
+        {
+            self.checking.fetch_sub(1, Ordering::SeqCst);
+            cut.cut();
+            return;
+        }
+        let gate = self.clone();
+        std::thread::spawn(move || {
+            let done = Arc::new(AtomicBool::new(false));
+            // one deadline for all of it, however slowly the bytes come
+            let (d, c) = (done.clone(), cut.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(HANDSHAKE);
+                if !d.load(Ordering::SeqCst) {
+                    c.cut();
+                }
+            });
+            conn.guard();
+            let proven = conn.set_timeout(Some(HANDSHAKE)).ok().and_then(|_| {
+                let mut ch = inv.accept(conn).ok()?;
+                let first = ch.recv().ok()?;
+                Some((ch, first))
+            });
+            done.store(true, Ordering::SeqCst);
+            match proven {
+                Some((ch, first)) if !gate.stopped.load(Ordering::SeqCst) => {
+                    ch.stream().set_timeout(None).ok();
+                    ch.stream().proven();
+                    let ready = Ready {
+                        ch: Replay {
+                            first: Some(first),
+                            inner: ch,
+                        },
+                        cut: cut.clone(),
+                        inv,
+                    };
+                    if gate.proven.try_send(ready).is_err() {
+                        cut.cut();
+                    }
+                }
+                _ => cut.cut(),
+            }
+            gate.checking.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+}
 
 /// A new QR code and the ways in it that the app opens.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -190,14 +288,22 @@ impl Vault {
                 }
             })?;
         let door = Arc::new(Door::open().map_err(failed)?);
-        let (door_bell, arrivals) = sync_channel::<Box<dyn Conn>>(WAITING);
-        let bell = door_bell.clone();
-        let d = door.clone();
-        // the network's way in: its connections wait with the others; ends on stop
+        let (proven, arrivals) = sync_channel(4);
+        let gate = Arc::new(Gate {
+            next: Mutex::new(None),
+            proven,
+            checking: AtomicUsize::new(0),
+            stopped: AtomicBool::new(false),
+        });
+        let (d, g) = (door.clone(), gate.clone());
+        // the network's way in; ends on stop
         std::thread::spawn(move || {
-            while let Ok(Some((s, _))) = d.wait() {
-                if let Err(TrySendError::Disconnected(_)) = bell.try_send(Box::new(s)) {
-                    break;
+            loop {
+                match d.wait() {
+                    Ok(Some((s, _))) => g.check(Box::new(s)),
+                    Ok(None) => break,
+                    // a phone that reset before it was let in, out of sockets: go on
+                    Err(_) => std::thread::sleep(Duration::from_millis(100)),
                 }
             }
         });
@@ -206,11 +312,9 @@ impl Vault {
             lawyer: Mutex::new(lawyer),
             name,
             door,
-            next: Mutex::new(None),
+            gate,
             arrivals: Mutex::new(arrivals),
-            door_bell,
             current: Mutex::new(None),
-            stopped: AtomicBool::new(false),
         }))
     }
 }
@@ -253,22 +357,15 @@ impl Meeting {
             aware: aware_of(&inv.engagement),
             ble: inv.engagement.ble().map(|u| uuid_text(&u)),
         };
-        *self.next.lock().unwrap() = Some(inv);
+        *self.gate.next.lock().unwrap() = Some(Arc::new(inv));
         Ok(invite)
     }
 
-    /// A phone connected another way than the network (Bluetooth): it waits its turn as the
-    /// network's do. Turned away (closed) when too many wait, or the meeting stopped.
+    /// A phone connected another way than the network (Bluetooth): it is checked, and waits
+    /// its turn, as the network's are.
     pub fn arrive(&self, connection: Arc<Connection>) {
-        let Some(c) = connection.take() else { return };
-        if self.stopped.load(Ordering::SeqCst) {
-            c.cutter().cut();
-            return;
-        }
-        if let Err(TrySendError::Full(c) | TrySendError::Disconnected(c)) =
-            self.door_bell.try_send(c)
-        {
-            c.cutter().cut();
+        if let Some(c) = connection.take() {
+            self.gate.check(c);
         }
     }
 
@@ -280,30 +377,29 @@ impl Meeting {
     pub fn wait(&self, desk: Arc<dyn Desk>) -> Turn {
         let arrivals = self.arrivals.lock().unwrap();
         loop {
-            if self.stopped.load(Ordering::SeqCst) {
+            if self.gate.stopped.load(Ordering::SeqCst) {
                 return Turn::Stopped;
             }
-            let stream = match arrivals.recv_timeout(Duration::from_millis(100)) {
-                Ok(s) => s,
+            let ready = match arrivals.recv_timeout(Duration::from_millis(100)) {
+                Ok(r) => r,
                 Err(_) => continue,
             };
-            let Some(inv) = self.next.lock().unwrap().clone() else {
-                stream.cutter().cut();
-                return Turn::Refused {
-                    why: "no QR code shown".into(),
-                };
-            };
-            *self.current.lock().unwrap() = Some(stream.cutter());
-            if self.stopped.load(Ordering::SeqCst) {
-                stream.cutter().cut();
+            let shown = self.gate.next.lock().unwrap().clone();
+            if !shown.is_some_and(|s| Arc::ptr_eq(&s, &ready.inv)) {
+                // proved a QR code that is used up: the same phone, connected twice
+                ready.cut.cut();
+                continue;
             }
-            let r = self.serve(&inv, stream, &desk);
+            *self.current.lock().unwrap() = Some(ready.cut.clone());
+            if self.gate.stopped.load(Ordering::SeqCst) {
+                ready.cut.cut();
+            }
+            let r = self.serve(ready, &desk);
             self.current.lock().unwrap().take();
-            if self.stopped.load(Ordering::SeqCst) {
+            if self.gate.stopped.load(Ordering::SeqCst) {
                 return Turn::Stopped;
             }
             match r {
-                // not the phone that scanned this QR code: wait for that one
                 None => continue,
                 Some(t) => return t,
             }
@@ -313,7 +409,7 @@ impl Meeting {
     /// Ends [`Meeting::wait`] (the lawyer left the screen): the signer at the phone, if any, is
     /// cut off and nothing changes.
     pub fn stop(&self) {
-        self.stopped.store(true, Ordering::SeqCst);
+        self.gate.stopped.store(true, Ordering::SeqCst);
         self.door.stopper().store(true, Ordering::SeqCst);
         if let Some(c) = self.current.lock().unwrap().as_ref() {
             c.cut();
@@ -366,15 +462,9 @@ impl Meeting {
 const HANDSHAKE: Duration = Duration::from_secs(10);
 
 impl Meeting {
-    /// One connection; None when it was not the signer this QR code was shown to.
-    fn serve(&self, inv: &Invitation, stream: Box<dyn Conn>, desk: &Arc<dyn Desk>) -> Option<Turn> {
-        stream.set_timeout(Some(HANDSHAKE)).ok()?;
-        let clock = stream.timer();
-        let cut = stream.cutter();
-        let Ok(mut ch) = inv.accept(stream) else {
-            cut.cut();
-            return None;
-        };
+    /// The signer who scanned the QR code shown; None when they went before saying who.
+    fn serve(&self, ready: Ready, desk: &Arc<dyn Desk>) -> Option<Turn> {
+        let Ready { mut ch, cut, .. } = ready;
         let env = self.nca.engine.env();
         let mut proven = false;
         let mut lawyer = self.lawyer.lock().unwrap();
@@ -385,8 +475,7 @@ impl Meeting {
                 // the certificate came in the session: this is the phone that scanned, and
                 // the QR code is used up
                 proven = true;
-                clock.set(None);
-                self.next.lock().unwrap().take();
+                self.gate.next.lock().unwrap().take();
                 desk.arrived(Person {
                     name: name.to_string(),
                     iin: iin.map(str::to_string),

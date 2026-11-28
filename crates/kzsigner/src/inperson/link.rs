@@ -24,6 +24,11 @@ pub trait Conn: Read + Write + Send {
     fn cutter(&self) -> Cutter;
     /// Sets the read timeout from any thread, as [`Conn::set_timeout`].
     fn timer(&self) -> Timer;
+    /// Holds little of what comes until [`Conn::proven`]: the other phone hasn't shown it
+    /// scanned the QR code yet. (A socket's buffer is the system's, and small already.)
+    fn guard(&self) {}
+    /// The other phone proved it scanned the QR code: what comes may be big now.
+    fn proven(&self) {}
 }
 
 /// Sets a [`Conn`]'s read timeout from another thread.
@@ -84,6 +89,12 @@ impl Conn for Box<dyn Conn> {
     fn timer(&self) -> Timer {
         (**self).timer()
     }
+    fn guard(&self) {
+        (**self).guard()
+    }
+    fn proven(&self) {
+        (**self).proven()
+    }
 }
 
 /// Sends a [`Link`]'s packets: the app's side of the radio.
@@ -98,18 +109,33 @@ pub trait Radio: Send + Sync {
 /// The most a [`Link`] holds of what came and wasn't read yet: a whole PDF and some. More
 /// than that cuts the link.
 const MAX_BUFFERED: usize = 300 * 1024 * 1024;
+/// What a [`Conn::guard`]ed link holds: the session's first frames, and some.
+const GUARDED: usize = 128 * 1024;
 /// The smallest packet: BLE's default (23-byte MTU, 3 of them ATT's).
 pub const MIN_PACKET: usize = 20;
 /// The largest packet BLE carries (512 bytes of attribute value).
 pub const MAX_PACKET: usize = 512;
 
-#[derive(Default)]
 struct Inbox {
     bytes: VecDeque<u8>,
     closed: bool,
     timeout: Option<Duration>,
     /// Bytes received in all, for the app's progress.
     total: u64,
+    /// The most it holds unread.
+    cap: usize,
+}
+
+impl Default for Inbox {
+    fn default() -> Inbox {
+        Inbox {
+            bytes: VecDeque::new(),
+            closed: false,
+            timeout: None,
+            total: 0,
+            cap: MAX_BUFFERED,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -166,7 +192,7 @@ impl Feed {
             return;
         }
         match packet.first() {
-            Some(0 | 1) if b.bytes.len() + packet.len() <= MAX_BUFFERED => {
+            Some(0 | 1) if b.bytes.len() + packet.len() <= b.cap => {
                 b.bytes.extend(&packet[1..]);
                 b.total += packet.len() as u64 - 1;
             }
@@ -263,6 +289,12 @@ impl Conn for Link {
             shared.close();
             radio.close();
         })
+    }
+    fn guard(&self) {
+        self.shared.inbox.lock().unwrap().cap = GUARDED;
+    }
+    fn proven(&self) {
+        self.shared.inbox.lock().unwrap().cap = MAX_BUFFERED;
     }
     fn timer(&self) -> Timer {
         let shared = self.shared.clone();
@@ -407,5 +439,27 @@ mod tests {
         let mut b = Vec::new();
         a.read_to_end(&mut b).unwrap();
         assert_eq!(b, [7]);
+    }
+
+    #[test]
+    fn a_guarded_link_holds_little_until_proven() {
+        let (a, b) = radio_pair(MAX_PACKET);
+        let (mut a, mut b) = (a, b);
+        a.guard();
+        b.write_all(&vec![1; GUARDED - 1000]).unwrap();
+        b.flush().unwrap();
+        a.proven();
+        b.write_all(&vec![2; GUARDED]).unwrap();
+        b.flush().unwrap();
+        let mut got = vec![0; 2 * GUARDED - 1000];
+        a.read_exact(&mut got).unwrap();
+
+        let (mut a, mut b) = radio_pair(MAX_PACKET);
+        a.guard();
+        b.write_all(&vec![1; GUARDED + 1000]).unwrap();
+        assert!(b.flush().is_err(), "cut once it held too much");
+        let mut rest = Vec::new();
+        a.read_to_end(&mut rest).unwrap();
+        assert!(rest.len() <= GUARDED);
     }
 }

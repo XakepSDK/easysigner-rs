@@ -45,9 +45,11 @@ import android.os.ParcelUuid
 import java.net.Socket
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellableContinuation
@@ -157,14 +159,29 @@ class AndroidRadios(private val context: Context) : Radios {
         }
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
 
-    private fun granted() = radioPermissions().all {
-        context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED
-    }
+    private fun granted(vararg p: String) = p.all { context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
 
-    override val hasAware get() = granted() && awareManager?.isAvailable == true
+    override val hasAware
+        get() = awareManager?.isAvailable == true &&
+            if (Build.VERSION.SDK_INT >= 33) {
+                granted(Manifest.permission.NEARBY_WIFI_DEVICES)
+            } else {
+                granted(Manifest.permission.ACCESS_FINE_LOCATION)
+            }
 
+    // Android 11 also needs location turned on to find the other phone
     override val hasBluetooth
-        get() = granted() &&
+        get() = (
+            if (Build.VERSION.SDK_INT >= 31) {
+                granted(
+                    Manifest.permission.BLUETOOTH_SCAN,
+                    Manifest.permission.BLUETOOTH_CONNECT,
+                    Manifest.permission.BLUETOOTH_ADVERTISE
+                )
+            } else {
+                granted(Manifest.permission.ACCESS_FINE_LOCATION)
+            }
+            ) &&
             context.packageManager.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE) &&
             bt?.adapter?.isEnabled == true
 
@@ -187,14 +204,17 @@ class AndroidRadios(private val context: Context) : Radios {
 
     /** One QR code's ways in. */
     private inner class Hosting {
-        private var awareSession: WifiAwareSession? = null
-        private var publish: PublishDiscoverySession? = null
+        @Volatile private var awareSession: WifiAwareSession? = null
+
+        @Volatile private var publish: PublishDiscoverySession? = null
         private val networks = mutableListOf<ConnectivityManager.NetworkCallback>()
-        private var server: BluetoothGattServer? = null
-        private var advertising: AdvertiseCallback? = null
+
+        @Volatile private var server: BluetoothGattServer? = null
+
+        @Volatile private var advertising: AdvertiseCallback? = null
         private val links = ConcurrentHashMap<String, RadioLink>()
         private val mtus = ConcurrentHashMap<String, Int>()
-        private val sent = ConcurrentHashMap<String, SynchronousQueue<Boolean>>()
+        private val sent = ConcurrentHashMap<String, LinkedBlockingQueue<Boolean>>()
 
         @Volatile private var closed = false
 
@@ -266,9 +286,11 @@ class AndroidRadios(private val context: Context) : Radios {
             service.addCharacteristic(s2c)
 
             /** Notifies [device] of one packet and waits until it went. */
-            fun push(device: BluetoothDevice, packet: ByteArray): Boolean {
+            fun push(device: BluetoothDevice, packet: ByteArray): Boolean = synchronized(s2c) {
+                // one notification in flight (and before Android 13, one value on the characteristic)
                 val s = server ?: return false
-                val q = sent.getOrPut(device.address) { SynchronousQueue() }
+                val q = sent.getOrPut(device.address) { LinkedBlockingQueue() }
+                q.clear()
                 val started = if (Build.VERSION.SDK_INT >= 33) {
                     s.notifyCharacteristicChanged(device, s2c, false, packet) == BluetoothStatusCodes.SUCCESS
                 } else {
@@ -277,7 +299,7 @@ class AndroidRadios(private val context: Context) : Radios {
                     @Suppress("DEPRECATION")
                     s.notifyCharacteristicChanged(device, s2c, false)
                 }
-                return started && q.poll(PACKET_MS, TimeUnit.MILLISECONDS) == true
+                started && q.poll(PACKET_MS, TimeUnit.MILLISECONDS) == true
             }
 
             val callback = object : BluetoothGattServerCallback() {
@@ -386,14 +408,17 @@ class AndroidRadios(private val context: Context) : Radios {
 
     override suspend fun aware(aware: Aware): Dialed = suspendCancellableCoroutine { cont ->
         val m = awareManager ?: return@suspendCancellableCoroutine cont.fail("no Wi-Fi Aware")
-        var session: WifiAwareSession? = null
-        var subscribe: SubscribeDiscoverySession? = null
-        var network: ConnectivityManager.NetworkCallback? = null
+        // set on the radios' thread, read by release from any
+        val session = AtomicReference<WifiAwareSession?>()
+        val subscribe = AtomicReference<SubscribeDiscoverySession?>()
+        val network = AtomicReference<ConnectivityManager.NetworkCallback?>()
         val done = AtomicBoolean(false)
+        val said = AtomicBoolean(false)
+        val connecting = AtomicBoolean(false)
         val release = {
-            network?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }
-            subscribe?.close()
-            session?.close()
+            network.get()?.let { runCatching { connectivity.unregisterNetworkCallback(it) } }
+            subscribe.get()?.close()
+            session.get()?.close()
         }
         cont.invokeOnCancellation { if (done.compareAndSet(false, true)) release() }
         fun fail(why: String) {
@@ -402,12 +427,35 @@ class AndroidRadios(private val context: Context) : Radios {
                 cont.resumeWithException(IllegalStateException(why))
             }
         }
+
+        /** The link is up: connects to the lawyer's phone over it (off the radios' thread: it blocks). */
+        fun connect(n: Network, addr: java.net.Inet6Address, port: Int) = Thread {
+            try {
+                val socket: Socket = n.socketFactory.createSocket(addr, port)
+                val fd = ParcelFileDescriptor.fromSocket(socket).detachFd()
+                val c = Connection.fromFd(fd)
+                if (done.compareAndSet(false, true)) {
+                    cont.resume(
+                        Dialed(c, Way.AWARE) {
+                            runCatching { socket.close() }
+                            release()
+                        }
+                    )
+                } else {
+                    c.cut()
+                    socket.close()
+                }
+            } catch (e: Exception) {
+                fail("Wi-Fi Aware connect: $e")
+            }
+        }.start()
+
         m.attach(
             object : AttachCallback() {
                 override fun onAttachFailed() = fail("Wi-Fi Aware attach failed")
 
                 override fun onAttached(s: WifiAwareSession) {
-                    session = s
+                    session.set(s)
                     if (done.get()) {
                         s.close()
                         return
@@ -419,16 +467,23 @@ class AndroidRadios(private val context: Context) : Radios {
                     s.subscribe(
                         config,
                         object : DiscoverySessionCallback() {
-                            override fun onSubscribeStarted(session: SubscribeDiscoverySession) {
-                                subscribe = session
+                            override fun onSubscribeStarted(sub: SubscribeDiscoverySession) {
+                                subscribe.set(sub)
                             }
 
                             override fun onSessionConfigFailed() = fail("Wi-Fi Aware subscribe failed")
 
+                            override fun onMessageSendFailed(messageId: Int) = fail("Wi-Fi Aware hello not sent")
+
                             override fun onServiceDiscovered(peer: PeerHandle, info: ByteArray, filter: List<ByteArray>) {
-                                val sub = subscribe ?: return
-                                if (network != null) return
-                                sub.sendMessage(peer, 1, "hello".toByteArray())
+                                if (said.getAndSet(true)) return
+                                subscribe.get()?.sendMessage(peer, 1, "hello".toByteArray())
+                            }
+
+                            // the lawyer's phone asked for its end of the link first: now this end
+                            override fun onMessageReceived(peer: PeerHandle, message: ByteArray) {
+                                val sub = subscribe.get() ?: return
+                                if (network.get() != null || done.get()) return
                                 val spec = WifiAwareNetworkSpecifier.Builder(sub, peer)
                                     .setPskPassphrase(aware.passphrase)
                                     .build()
@@ -436,33 +491,13 @@ class AndroidRadios(private val context: Context) : Radios {
                                     override fun onCapabilitiesChanged(n: Network, caps: NetworkCapabilities) {
                                         val i = caps.transportInfo as? WifiAwareNetworkInfo ?: return
                                         val addr = i.peerIpv6Addr ?: return
-                                        if (done.get()) return
-                                        // off the radio's thread: connecting blocks
-                                        Thread {
-                                            try {
-                                                val socket: Socket = n.socketFactory.createSocket(addr, i.port)
-                                                val fd = ParcelFileDescriptor.fromSocket(socket).detachFd()
-                                                val c = Connection.fromFd(fd)
-                                                if (done.compareAndSet(false, true)) {
-                                                    cont.resume(
-                                                        Dialed(c, Way.AWARE) {
-                                                            runCatching { socket.close() }
-                                                            release()
-                                                        }
-                                                    )
-                                                } else {
-                                                    c.cut()
-                                                    socket.close()
-                                                }
-                                            } catch (e: Exception) {
-                                                fail("Wi-Fi Aware connect: $e")
-                                            }
-                                        }.start()
+                                        if (done.get() || connecting.getAndSet(true)) return
+                                        connect(n, addr, i.port)
                                     }
 
                                     override fun onUnavailable() = fail("Wi-Fi Aware link refused")
                                 }
-                                network = cb
+                                network.set(cb)
                                 connectivity.requestNetwork(awareRequest(spec), cb)
                             }
                         },
@@ -477,33 +512,55 @@ class AndroidRadios(private val context: Context) : Radios {
     override suspend fun bluetooth(uuid: String): Dialed = suspendCancellableCoroutine { cont ->
         val adapter = bt?.adapter ?: return@suspendCancellableCoroutine cont.fail("no Bluetooth")
         val scanner = adapter.bluetoothLeScanner ?: return@suspendCancellableCoroutine cont.fail("no Bluetooth")
+        val service = UUID.fromString(uuid)
         val done = AtomicBoolean(false)
-        var gatt: BluetoothGatt? = null
-        var link: RadioLink? = null
-        var mtu = 23
-        val written = SynchronousQueue<Boolean>()
+        val closed = AtomicBoolean(false)
+        val gatt = AtomicReference<BluetoothGatt?>()
+        val link = AtomicReference<RadioLink?>()
+        val mtu = AtomicInteger(23)
+        // the radio's answer to the one write in flight
+        val written = LinkedBlockingQueue<Boolean>()
+        val writing = Any()
         val scanning = AtomicBoolean(true)
         lateinit var scan: ScanCallback
-        val release = {
+
+        /** Ends it all, once; doesn't wait (the end is only said if the radio takes it at once). */
+        fun shut(state: BluetoothGattCharacteristic?) {
             if (scanning.getAndSet(false)) runCatching { scanner.stopScan(scan) }
-            link?.closed()
-            gatt?.let {
-                runCatching { it.disconnect() }
-                runCatching { it.close() }
+            if (closed.getAndSet(true)) return
+            link.get()?.closed()
+            written.offer(false)
+            val g = gatt.get() ?: return
+            handler.post {
+                if (state != null) {
+                    runCatching {
+                        if (Build.VERSION.SDK_INT >= 33) {
+                            g.writeCharacteristic(state, byteArrayOf(END), BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            state.value = byteArrayOf(END)
+                            @Suppress("DEPRECATION")
+                            g.writeCharacteristic(state)
+                        }
+                    }
+                }
+                runCatching { g.disconnect() }
+                runCatching { g.close() }
             }
-            Unit
         }
-        cont.invokeOnCancellation { if (done.compareAndSet(false, true)) release() }
+        cont.invokeOnCancellation { if (done.compareAndSet(false, true)) shut(null) }
         fun fail(why: String) {
             if (done.compareAndSet(false, true)) {
-                release()
+                shut(null)
                 cont.resumeWithException(IllegalStateException(why))
             }
         }
 
         /** Writes one packet (or the state) without response and waits for the radio to take it. */
-        fun write(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray): Boolean {
+        fun write(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray): Boolean = synchronized(writing) {
             repeat(50) {
+                if (closed.get()) return false
+                written.clear()
                 val started = if (Build.VERSION.SDK_INT >= 33) {
                     g.writeCharacteristic(c, value, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) ==
                         BluetoothStatusCodes.SUCCESS
@@ -518,7 +575,7 @@ class AndroidRadios(private val context: Context) : Radios {
                 if (started) return written.poll(PACKET_MS, TimeUnit.MILLISECONDS) == true
                 Thread.sleep(20) // busy with the last one
             }
-            return false
+            false
         }
 
         val callback = object : BluetoothGattCallback() {
@@ -527,20 +584,19 @@ class AndroidRadios(private val context: Context) : Radios {
                     BluetoothProfile.STATE_CONNECTED -> if (!g.requestMtu(MTU)) g.discoverServices()
 
                     BluetoothProfile.STATE_DISCONNECTED -> {
-                        link?.closed()
-                        written.offer(false)
                         fail("Bluetooth disconnected")
+                        shut(null)
                     }
                 }
             }
 
             override fun onMtuChanged(g: BluetoothGatt, value: Int, status: Int) {
-                if (status == BluetoothGatt.GATT_SUCCESS) mtu = value
+                if (status == BluetoothGatt.GATT_SUCCESS) mtu.set(value)
                 g.discoverServices()
             }
 
             override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-                val s2c = g.getService(UUID.fromString(uuid))?.getCharacteristic(SERVER2CLIENT)
+                val s2c = g.getService(service)?.getCharacteristic(SERVER2CLIENT)
                     ?: return fail("not the lawyer's phone")
                 g.setCharacteristicNotification(s2c, true)
                 val d = s2c.getDescriptor(CCCD) ?: return fail("not the lawyer's phone")
@@ -557,25 +613,22 @@ class AndroidRadios(private val context: Context) : Radios {
 
             override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
                 if (status != BluetoothGatt.GATT_SUCCESS) return fail("Bluetooth notifications refused")
-                val service = g.getService(UUID.fromString(uuid)) ?: return fail("not the lawyer's phone")
-                val state = service.getCharacteristic(STATE) ?: return fail("not the lawyer's phone")
-                val c2s = service.getCharacteristic(CLIENT2SERVER) ?: return fail("not the lawyer's phone")
+                val svc = g.getService(service) ?: return fail("not the lawyer's phone")
+                val state = svc.getCharacteristic(STATE) ?: return fail("not the lawyer's phone")
+                val c2s = svc.getCharacteristic(CLIENT2SERVER) ?: return fail("not the lawyer's phone")
                 // off the radio's thread: a write waits for its callback on it
                 Thread {
                     if (!write(g, state, byteArrayOf(START))) return@Thread fail("Bluetooth start refused")
                     val l = RadioLink(
                         object : Radio {
                             override fun send(packet: ByteArray) = write(g, c2s, packet)
-                            override fun disconnect() {
-                                runCatching { write(g, state, byteArrayOf(END)) }
-                                runCatching { g.disconnect() }
-                            }
+                            override fun disconnect() = shut(state)
                         },
-                        (mtu - 3).toUInt()
+                        (mtu.get() - 3).toUInt()
                     )
-                    link = l
+                    link.set(l)
                     if (done.compareAndSet(false, true)) {
-                        cont.resume(Dialed(l.connection(), Way.BLUETOOTH) { release() })
+                        cont.resume(Dialed(l.connection(), Way.BLUETOOTH) { shut(state) })
                     } else {
                         l.closed()
                     }
@@ -587,13 +640,13 @@ class AndroidRadios(private val context: Context) : Radios {
             }
 
             override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) {
-                if (c.uuid == SERVER2CLIENT) link?.received(value)
+                if (c.uuid == SERVER2CLIENT) link.get()?.received(value)
             }
 
             @Deprecated("before Android 13")
             override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
                 @Suppress("DEPRECATION")
-                if (Build.VERSION.SDK_INT < 33 && c.uuid == SERVER2CLIENT) link?.received(c.value)
+                if (Build.VERSION.SDK_INT < 33 && c.uuid == SERVER2CLIENT) link.get()?.received(c.value)
             }
         }
         scan = object : ScanCallback() {
@@ -601,13 +654,13 @@ class AndroidRadios(private val context: Context) : Radios {
                 if (!scanning.getAndSet(false)) return
                 runCatching { scanner.stopScan(this) }
                 if (done.get()) return
-                gatt = result.device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+                gatt.set(result.device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE, 0, handler))
             }
 
             override fun onScanFailed(errorCode: Int) = fail("Bluetooth scan failed: $errorCode")
         }
         scanner.startScan(
-            listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(UUID.fromString(uuid))).build()),
+            listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(service)).build()),
             ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(),
             scan
         )
