@@ -1,4 +1,5 @@
-//! Signing in person, two phones over TCP on 127.0.0.1, against the fake NCA servers.
+//! Signing in person, two phones over TCP on 127.0.0.1 or over Bluetooth in memory, against
+//! the fake NCA servers.
 
 use super::sign::{fake_nca, file};
 use super::*;
@@ -98,6 +99,49 @@ fn meeting(test: &str, nca: &Arc<Nca>) -> (Arc<Meeting>, Arc<SoftwareGuard>) {
     (m, g)
 }
 
+/// The QR code for the next signer, with every way in.
+fn invite(m: &Meeting) -> String {
+    m.invite(vec!["127.0.0.1".into()], true, true).unwrap().qr
+}
+
+/// Bluetooth between two phones, in memory: the signer's link and the lawyer's.
+fn radio_pair(packet: u32) -> (Arc<RadioLink>, Arc<RadioLink>) {
+    #[derive(Default)]
+    struct Air(Mutex<Option<Arc<RadioLink>>>);
+    impl Radio for Air {
+        fn send(&self, p: Vec<u8>) -> bool {
+            assert!(p.len() <= packet_max());
+            match &*self.0.lock().unwrap() {
+                Some(l) => {
+                    l.received(p);
+                    true
+                }
+                None => false,
+            }
+        }
+        fn disconnect(&self) {
+            if let Some(l) = self.0.lock().unwrap().take() {
+                l.closed();
+            }
+        }
+    }
+    fn packet_max() -> usize {
+        512
+    }
+    let (a, b) = (Arc::new(Air::default()), Arc::new(Air::default()));
+    let signer = RadioLink::new(a.clone(), packet);
+    let lawyer = RadioLink::new(b.clone(), packet);
+    *a.0.lock().unwrap() = Some(lawyer.clone());
+    *b.0.lock().unwrap() = Some(signer.clone());
+    (signer, lawyer)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Way {
+    Tcp,
+    Ble,
+}
+
 /// One signer's whole visit: scan, read, sign; the lawyer's turn as it ended.
 fn come(
     m: &Arc<Meeting>,
@@ -107,10 +151,35 @@ fn come(
     nca: &Arc<Nca>,
     online: bool,
 ) -> (Visit, Option<Outcome>, Turn) {
-    let qr = m.invite(vec!["127.0.0.1".into()]).unwrap();
+    come_by(Way::Tcp, m, desk, v, id, nca, online)
+}
+
+fn come_by(
+    way: Way,
+    m: &Arc<Meeting>,
+    desk: Arc<Screen>,
+    v: &Vault,
+    id: &str,
+    nca: &Arc<Nca>,
+    online: bool,
+) -> (Visit, Option<Outcome>, Turn) {
+    let qr = invite(m);
     let mm = m.clone();
     let h = thread::spawn(move || mm.wait(desk));
-    let guest = v.visit(nca.clone(), id.into(), qr, online).unwrap();
+    let c = match way {
+        Way::Tcp => dial(qr.clone()).unwrap(),
+        Way::Ble => {
+            let (signer, lawyer) = radio_pair(182);
+            m.arrive(lawyer.connection());
+            signer.connection()
+        }
+    };
+    let guest = v
+        .visit(nca.clone(), id.into(), qr, online, c.clone())
+        .unwrap();
+    if let Way::Ble = way {
+        assert!(c.received_bytes().unwrap() > 0);
+    }
     let visit = guest.visit();
     let outcome = if let Visit::Sign { .. } = visit {
         let r = guest.read().unwrap();
@@ -191,12 +260,16 @@ fn rejected_offline_and_stopped() {
 
     // a QR that is not ours, and a phone nobody listens at
     assert!(matches!(
-        v.visit(nca.clone(), id.clone(), "hello".into(), true),
+        dial("hello".into()),
+        Err(MeetError::NotAnInvitation)
+    ));
+    assert!(matches!(
+        ways("hello".into()),
         Err(MeetError::NotAnInvitation)
     ));
 
     // the lawyer leaves the screen
-    let _ = m.invite(vec!["127.0.0.1".into()]).unwrap();
+    let _ = invite(&m);
     let mm = m.clone();
     let h = thread::spawn(move || mm.wait(screen(true)));
     thread::sleep(std::time::Duration::from_millis(100));
@@ -243,7 +316,7 @@ fn strangers_dont_use_up_the_qr_code() {
     let nca = fake_nca(false);
     let (m, _) = meeting("meet-lawyer3", &nca);
     let (v, id, _) = person("meet-signer3", "keys/bob_gost2015_256.p12");
-    let qr = m.invite(vec!["127.0.0.1".into()]).unwrap();
+    let qr = invite(&m);
     let port = qr_port(&qr);
     let mm = m.clone();
     let h = thread::spawn(move || mm.wait(screen(true)));
@@ -258,12 +331,80 @@ fn strangers_dont_use_up_the_qr_code() {
     s.write_all(&[0, 0, 0, 40]).unwrap();
     s.write_all(&[7; 40]).unwrap();
     drop(s);
+    // and strangers who connect and say nothing, over the network and Bluetooth: they don't
+    // hold up the signer who scanned (each is checked on its own, and dropped after 10 s)
+    let silent: Vec<_> = (0..3)
+        .map(|_| std::net::TcpStream::connect(("127.0.0.1", port)).unwrap())
+        .collect();
+    let (quiet, theirs) = radio_pair(20);
+    m.arrive(theirs.connection());
+    let started = std::time::Instant::now();
     // the signer who scanned
-    let g = v.visit(nca.clone(), id.clone(), qr, true).unwrap();
+    // a stranger over Bluetooth who connects and goes
+    let (_, theirs) = radio_pair(20);
+    m.arrive(theirs.connection());
+    theirs.closed();
+    let g = v
+        .visit(nca.clone(), id.clone(), qr, true, dial_any(&m))
+        .unwrap_or_else(|e| panic!("{e}"));
     assert!(matches!(g.visit(), Visit::Sign { .. }), "{:?}", g.visit());
     let o = v.sign_visit(g, None, sign_prompt(), "en".into()).unwrap();
     assert!(o.accepted);
     assert!(matches!(h.join().unwrap(), Turn::Signed { .. }));
+    assert!(started.elapsed() < std::time::Duration::from_secs(8));
+    drop((silent, quiet));
+}
+
+/// Over Bluetooth, the signer's phone dials nothing: its link goes to the lawyer's.
+fn dial_any(m: &Meeting) -> Arc<Connection> {
+    let (signer, lawyer) = radio_pair(512);
+    m.arrive(lawyer.connection());
+    signer.connection()
+}
+
+/// The whole meeting over Bluetooth, small packets and big: sign, then the signed copy.
+#[test]
+fn signing_over_bluetooth() {
+    let nca = fake_nca(false);
+    let (m, _) = meeting("meet-lawyer4", &nca);
+    let (v, id, _) = person("meet-signer4", "keys/bob_gost2015_256.p12");
+    let (visit, outcome, turn) = come_by(Way::Ble, &m, screen(true), &v, &id, &nca, true);
+    assert!(matches!(visit, Visit::Sign { number: 2, .. }), "{visit:?}");
+    assert_eq!(outcome, Some(Outcome { accepted: true }));
+    assert!(matches!(turn, Turn::Signed { .. }), "{turn:?}");
+    m.finish().unwrap();
+    let (visit, _, turn) = come_by(Way::Ble, &m, screen(true), &v, &id, &nca, false);
+    let Visit::Signed { document: Some(d) } = visit else {
+        panic!("{visit:?}")
+    };
+    assert_eq!(d, m.signed().bytes);
+    assert!(matches!(turn, Turn::Collected { .. }), "{turn:?}");
+}
+
+/// What a QR code offers, as the signer's app reads it.
+#[test]
+fn the_ways_in_a_qr_code() {
+    let nca = fake_nca(false);
+    let (m, _) = meeting("meet-lawyer5", &nca);
+    let i = m.invite(vec!["192.168.1.5".into()], true, true).unwrap();
+    let w = ways(i.qr.clone()).unwrap();
+    assert!(w.tcp);
+    assert_eq!(w.aware, i.aware);
+    assert_eq!(w.ble, i.ble);
+    let a = w.aware.unwrap();
+    assert!((8..=63).contains(&a.passphrase.len()));
+    assert_eq!(w.ble.unwrap().len(), 36);
+    assert_ne!(m.invite(vec![], true, true).unwrap().aware.unwrap(), a);
+    let w = ways(m.invite(vec![], false, false).unwrap().qr).unwrap();
+    assert_eq!(
+        w,
+        Ways {
+            tcp: false,
+            aware: None,
+            ble: None
+        }
+    );
+    m.stop();
 }
 
 fn qr_port(qr: &str) -> u16 {

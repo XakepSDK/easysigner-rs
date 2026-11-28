@@ -228,7 +228,7 @@
     <string name="in_person_host_body">Choose a PDF and show a QR code. Each person scans it and signs on their own phone.</string>
     <string name="in_person_join">Scan a QR code</string>
     <string name="in_person_join_body">Sign a document that is on someone else\'s phone.</string>
-    <string name="in_person_wifi">Both phones must be on the same Wi-Fi, or one phone shares its hotspot with the other.</string>
+    <string name="in_person_wifi">Best on the same Wi-Fi, or one phone\'s hotspot. Without it, the phones connect directly over Wi-Fi Aware or Bluetooth: allow Nearby devices when asked.</string>
     <string name="meet_start_title">Sign together?</string>
     <string name="meet_start">Sign and show the QR code</string>
     <string name="meet_qr_title">Scan to sign</string>
@@ -254,8 +254,11 @@
     <string name="visit_scan_body">Point the camera at the QR code on the phone with the document.</string>
     <string name="visit_scan">Open the camera</string>
     <string name="visit_connecting">Connecting to the other phone…</string>
+    <string name="visit_receiving">Connected. Getting the document…</string>
+    <string name="visit_received">Received %1$s</string>
+    <string name="visit_bluetooth">Connected over Bluetooth. It\'s slow: a big document takes about a minute.</string>
     <string name="visit_not_invitation">This QR code isn\'t a signing invitation from kzsigner.</string>
-    <string name="visit_unreachable">Can\'t reach the other phone. Both phones must be on the same Wi-Fi, or on one phone\'s hotspot.</string>
+    <string name="visit_unreachable">Can\'t reach the other phone. Put both phones on the same Wi-Fi, or turn on Bluetooth on both.</string>
     <string name="visit_lost">The connection to the other phone was lost: %1$s</string>
     <string name="visit_asks">%1$s asks you to sign</string>
     <string name="visit_number">Signature %1$d</string>

@@ -1,5 +1,6 @@
 package kz.kzsigner
 
+import android.content.pm.PackageManager
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -141,10 +142,24 @@ fun App(model: AppModel, finish: () -> Unit) {
                     }
                 }
             }
+            // Wi-Fi Aware and Bluetooth need "Nearby devices"; without it, the network still works
+            var then by remember { mutableStateOf<(() -> Unit)?>(null) }
+            val nearby = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+                then?.invoke()
+                then = null
+            }
+            val withRadios: (() -> Unit) -> Unit = { next ->
+                if (radioPermissions().all { context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }) {
+                    next()
+                } else {
+                    then = next
+                    nearby.launch(radioPermissions())
+                }
+            }
             InPersonScreen(
                 onBack = back,
-                onHost = { pick.launch(arrayOf("application/pdf")) },
-                onJoin = { nav.navigate(Route.VISIT) }
+                onHost = { withRadios { pick.launch(arrayOf("application/pdf")) } },
+                onJoin = { withRadios { nav.navigate(Route.VISIT) } }
             )
         }
         composable(Route.MEET) {

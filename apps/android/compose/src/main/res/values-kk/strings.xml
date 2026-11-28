@@ -226,7 +226,7 @@
     <string name="in_person_host_body">PDF таңдап, QR-кодты көрсетіңіз. Әркім оны сканерлеп, өз телефонында қол қояды.</string>
     <string name="in_person_join">QR-кодты сканерлеу</string>
     <string name="in_person_join_body">Басқа біреудің телефонындағы құжатқа қол қою.</string>
-    <string name="in_person_wifi">Екі телефон да бір Wi-Fi желісінде болуы керек немесе бір телефон екіншісіне хотспот таратады.</string>
+    <string name="in_person_wifi">Ең жақсысы бір Wi-Fi желісінде немесе бір телефонның хотспотында. Онсыз телефондар Wi-Fi Aware немесе Bluetooth арқылы тікелей қосылады: сұралғанда жақын маңдағы құрылғыларға рұқсат беріңіз.</string>
     <string name="meet_start_title">Бірге қол қою керек пе?</string>
     <string name="meet_start">Қол қойып, QR-кодты көрсету</string>
     <string name="meet_qr_title">Қол қою үшін сканерлеңіз</string>
@@ -252,8 +252,11 @@
     <string name="visit_scan_body">Камераны құжат бар телефондағы QR-кодқа бағыттаңыз.</string>
     <string name="visit_scan">Камераны ашу</string>
     <string name="visit_connecting">Басқа телефонға қосылуда…</string>
+    <string name="visit_receiving">Қосылды. Құжат алынуда…</string>
+    <string name="visit_received">Алынды: %1$s</string>
+    <string name="visit_bluetooth">Bluetooth арқылы қосылды. Бұл баяу: үлкен құжат шамамен бір минут жүреді.</string>
     <string name="visit_not_invitation">Бұл QR-код kzsigner-ден қол қоюға шақыру емес.</string>
-    <string name="visit_unreachable">Басқа телефонға қосылу мүмкін емес. Екі телефон да бір Wi-Fi желісінде немесе біреуінің хотспотында болуы керек.</string>
+    <string name="visit_unreachable">Басқа телефонға қосылу мүмкін емес. Екі телефонды бір Wi-Fi желісіне қосыңыз немесе екеуінде де Bluetooth-ты қосыңыз.</string>
     <string name="visit_lost">Басқа телефонмен байланыс үзілді: %1$s</string>
     <string name="visit_asks">%1$s сізден қол қоюды сұрайды</string>
     <string name="visit_number">%1$d-қолтаңба</string>

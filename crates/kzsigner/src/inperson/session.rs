@@ -7,8 +7,8 @@
 //!
 //! The scheme and the key names are 18013-5's; the messages are this app's own (the session
 //! carries [`super::Channel`] messages, not CBOR mdoc requests). The transport is any byte
-//! stream: TCP on the same Wi-Fi network (or the lawyer's hotspot), or a socket the app made
-//! over Wi-Fi Aware.
+//! stream ([`super::link`]): TCP on the same Wi-Fi network (or the lawyer's hotspot), a socket
+//! the app made over Wi-Fi Aware, or Bluetooth LE.
 //!
 //! Who is who: the lawyer's phone plays 18013-5's mdoc (it shows the QR), the signer's its
 //! reader. Only the lawyer's phone is authenticated by the session (its key is in the QR the
@@ -51,8 +51,47 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 pub enum Hint {
     /// TCP to "address:port" on the same network.
     Tcp(String),
-    /// A Wi-Fi Aware service, by name (the app connects and hands over the socket).
+    /// A Wi-Fi Aware service of the app's, by this QR code's instance id (the app connects,
+    /// with [`Engagement::aware_passphrase`], and hands over the socket).
     Aware(String),
+    /// Bluetooth LE: the GATT service the lawyer's phone advertises, by UUID (18013-5's mdoc
+    /// peripheral server mode).
+    Ble([u8; 16]),
+}
+
+impl Hint {
+    /// A new Wi-Fi Aware instance id, for one QR code.
+    pub fn new_aware() -> Result<Hint> {
+        let mut b = [0u8; 6];
+        crate::random(&mut b)?;
+        Ok(Hint::Aware(hex(&b)))
+    }
+
+    /// A new Bluetooth service UUID (random, version 4), for one QR code.
+    pub fn new_ble() -> Result<Hint> {
+        let mut b = [0u8; 16];
+        crate::random(&mut b)?;
+        b[6] = (b[6] & 0x0f) | 0x40;
+        b[8] = (b[8] & 0x3f) | 0x80;
+        Ok(Hint::Ble(b))
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// A UUID's usual text: "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx".
+pub fn uuid_text(u: &[u8; 16]) -> String {
+    let h = hex(u);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    )
 }
 
 /// What the QR holds: the lawyer's one-time key and where to reach the phone.
@@ -72,12 +111,13 @@ impl Engagement {
         b.push(hints.len() as u8);
         for h in hints {
             let (kind, s) = match h {
-                Hint::Tcp(s) => (1u8, s),
-                Hint::Aware(s) => (2u8, s),
+                Hint::Tcp(s) => (1u8, s.as_bytes()),
+                Hint::Aware(s) => (2u8, s.as_bytes()),
+                Hint::Ble(u) => (3u8, &u[..]),
             };
             b.push(kind);
             b.push(s.len().min(255) as u8);
-            b.extend(&s.as_bytes()[..s.len().min(255)]);
+            b.extend(&s[..s.len().min(255)]);
         }
         b
     }
@@ -123,14 +163,46 @@ impl Engagement {
         for _ in 0..count {
             let kind = take(1)?[0];
             let n = take(1)?[0] as usize;
-            let s = String::from_utf8(take(n)?.to_vec()).map_err(|_| bad())?;
+            let b = take(n)?;
+            let text = || String::from_utf8(b.to_vec()).map_err(|_| bad());
             match kind {
-                1 => hints.push(Hint::Tcp(s)),
-                2 => hints.push(Hint::Aware(s)),
+                1 => hints.push(Hint::Tcp(text()?)),
+                2 => hints.push(Hint::Aware(text()?)),
+                3 => hints.push(Hint::Ble(b.try_into().map_err(|_| bad())?)),
                 _ => {} // a newer way to connect: this app uses the others
             }
         }
         Ok(Engagement { key, hints, raw })
+    }
+
+    /// The passphrase of this QR code's Wi-Fi Aware link: from its key, so anyone who scanned
+    /// it has it (the session's encryption doesn't rest on it).
+    pub fn aware_passphrase(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(b"kzsigner Wi-Fi Aware passphrase");
+        h.update(&self.key);
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&h.finalize()[..18])
+    }
+
+    /// The Wi-Fi Aware instance id, if the QR has one.
+    pub fn aware(&self) -> Option<&str> {
+        self.hints.iter().find_map(|h| match h {
+            Hint::Aware(s) => Some(s.as_str()),
+            _ => None,
+        })
+    }
+
+    /// The Bluetooth service UUID, if the QR has one.
+    pub fn ble(&self) -> Option<[u8; 16]> {
+        self.hints.iter().find_map(|h| match h {
+            Hint::Ble(u) => Some(*u),
+            _ => None,
+        })
+    }
+
+    /// The QR has addresses on a network.
+    pub fn has_tcp(&self) -> bool {
+        self.hints.iter().any(|h| matches!(h, Hint::Tcp(_)))
     }
 }
 
@@ -185,24 +257,23 @@ pub fn join<S: Read + Write + Send>(qr: &Engagement, mut stream: S) -> Result<Se
 
 /// The signer's side over TCP: tries each address in the QR.
 pub fn join_tcp(qr: &Engagement) -> Result<Secure<TcpStream>> {
-    let mut last = None;
-    #[allow(unused_assignments)]
+    join(qr, dial(qr)?)
+}
+
+/// Connects to the first address in the QR that answers (nothing is sent yet).
+pub fn dial(qr: &Engagement) -> Result<TcpStream> {
     for h in &qr.hints {
         let Hint::Tcp(a) = h else { continue };
         let Ok(addrs) = a.to_socket_addrs() else {
             continue;
         };
         for addr in addrs {
-            match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
-                Ok(s) => {
-                    s.set_nodelay(true).ok();
-                    return join(qr, s);
-                }
-                Err(e) => last = Some(e),
+            if let Ok(s) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+                s.set_nodelay(true).ok();
+                return Ok(s);
             }
         }
     }
-    let _ = last;
     Err(Error::new(tr(
         "Can't reach the lawyer's phone: both phones must be on the same Wi-Fi.",
     )))
@@ -210,24 +281,42 @@ pub fn join_tcp(qr: &Engagement) -> Result<Secure<TcpStream>> {
 
 /// A TCP port on the lawyer's phone that waits for one signer at a time.
 pub struct Door {
-    listener: TcpListener,
+    /// IPv6 (and IPv4 too, where the system joins them), then IPv4 where it doesn't (Windows).
+    listeners: Vec<TcpListener>,
     stop: Arc<AtomicBool>,
 }
 
 impl Door {
-    /// Opens a port on every network of the phone (the system picks the number).
+    /// Opens a port on every network of the phone, IPv6 too (Wi-Fi Aware links are), where
+    /// it has it; the system picks the number.
     pub fn open() -> Result<Door> {
-        let listener = TcpListener::bind(("0.0.0.0", 0))
-            .map_err(|e| Error::new(format!("could not open a port: {e}")))?;
-        listener.set_nonblocking(true).ok();
+        let failed = |e: std::io::Error| Error::new(format!("could not open a port: {e}"));
+        let mut listeners = Vec::new();
+        match TcpListener::bind(("::", 0)) {
+            Ok(v6) => {
+                let port = v6.local_addr().map_err(failed)?.port();
+                listeners.push(v6);
+                // taken already where IPv6 sockets take IPv4 too; else IPv4's own
+                if let Ok(v4) = TcpListener::bind(("0.0.0.0", port)) {
+                    listeners.push(v4);
+                }
+            }
+            Err(_) => listeners.push(TcpListener::bind(("0.0.0.0", 0)).map_err(failed)?),
+        }
+        for l in &listeners {
+            l.set_nonblocking(true).ok();
+        }
         Ok(Door {
-            listener,
+            listeners,
             stop: Arc::new(AtomicBool::new(false)),
         })
     }
 
     pub fn port(&self) -> u16 {
-        self.listener.local_addr().map(|a| a.port()).unwrap_or(0)
+        self.listeners[0]
+            .local_addr()
+            .map(|a| a.port())
+            .unwrap_or(0)
     }
 
     /// Stops [`Door::wait`] from another thread.
@@ -242,17 +331,18 @@ impl Door {
             if self.stop.load(Ordering::SeqCst) {
                 return Ok(None);
             }
-            match self.listener.accept() {
-                Ok((s, a)) => {
-                    s.set_nonblocking(false).ok();
-                    s.set_nodelay(true).ok();
-                    return Ok(Some((s, a)));
+            for l in &self.listeners {
+                match l.accept() {
+                    Ok((s, a)) => {
+                        s.set_nonblocking(false).ok();
+                        s.set_nodelay(true).ok();
+                        return Ok(Some((s, a)));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(Error::new(format!("could not accept: {e}"))),
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(e) => return Err(Error::new(format!("could not accept: {e}"))),
             }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }
@@ -416,11 +506,25 @@ mod tests {
         let inv = Invitation::new(vec![
             Hint::Tcp("192.168.1.20:41234".into()),
             Hint::Aware("kzsign-1".into()),
+            Hint::new_ble().unwrap(),
         ])
         .unwrap();
         let qr = inv.engagement.qr();
         assert!(qr.starts_with("KZSIGN1:"));
-        assert_eq!(Engagement::parse(&qr).unwrap(), inv.engagement);
+        let e = Engagement::parse(&qr).unwrap();
+        assert_eq!(e, inv.engagement);
+        assert_eq!(e.aware(), Some("kzsign-1"));
+        assert!(e.has_tcp());
+        let u = uuid_text(&e.ble().unwrap());
+        assert_eq!(u.len(), 36);
+        assert_eq!(&u[14..15], "4");
+        // the passphrase: the same on both phones, 8 to 63 characters, new with each QR
+        assert_eq!(e.aware_passphrase(), inv.engagement.aware_passphrase());
+        assert_eq!(e.aware_passphrase().len(), 24);
+        let other = Invitation::new(vec![]).unwrap().engagement;
+        assert_ne!(other.aware_passphrase(), e.aware_passphrase());
+        assert_eq!(other.aware(), None);
+        assert_eq!(other.ble(), None);
         assert!(Engagement::parse("https://example.com").is_err());
         assert!(Engagement::parse("KZSIGN1:AAAA").is_err());
         assert!(Engagement::parse(&qr[..qr.len() - 4]).is_err());

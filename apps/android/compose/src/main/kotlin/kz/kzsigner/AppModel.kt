@@ -74,7 +74,14 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     val checking = CheckFlow(docs, Dispatchers.IO)
 
     /** Signing in person, as the lawyer (the document here) or as a signer. */
-    val inPerson = InPersonFlow(viewModelScope, Dispatchers.IO, Dispatchers.Main, { (store as? NativeKeys)?.vault }, { nca })
+    val inPerson = InPersonFlow(
+        viewModelScope,
+        Dispatchers.IO,
+        Dispatchers.Main,
+        { (store as? NativeKeys)?.vault },
+        { nca },
+        radios = AndroidRadios(app)
+    )
 
     /** The keys, once read; null while reading. */
     var keys by mutableStateOf<Keys?>(null)
