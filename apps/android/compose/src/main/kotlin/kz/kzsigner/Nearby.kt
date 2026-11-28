@@ -122,10 +122,11 @@ fun radioPermissions(): Array<String> = when {
         Manifest.permission.BLUETOOTH_SCAN,
         Manifest.permission.BLUETOOTH_CONNECT,
         Manifest.permission.BLUETOOTH_ADVERTISE,
+        Manifest.permission.ACCESS_COARSE_LOCATION,
         Manifest.permission.ACCESS_FINE_LOCATION
     )
 
-    else -> arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+    else -> arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION)
 }
 
 /** The app's Wi-Fi Aware service: one QR code's instance is its match filter. */
