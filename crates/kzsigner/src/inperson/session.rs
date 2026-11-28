@@ -281,7 +281,8 @@ pub fn dial(qr: &Engagement) -> Result<TcpStream> {
 
 /// A TCP port on the lawyer's phone that waits for one signer at a time.
 pub struct Door {
-    listener: TcpListener,
+    /// IPv6 (and IPv4 too, where the system joins them), then IPv4 where it doesn't (Windows).
+    listeners: Vec<TcpListener>,
     stop: Arc<AtomicBool>,
 }
 
@@ -289,18 +290,33 @@ impl Door {
     /// Opens a port on every network of the phone, IPv6 too (Wi-Fi Aware links are), where
     /// it has it; the system picks the number.
     pub fn open() -> Result<Door> {
-        let listener = TcpListener::bind(("::", 0))
-            .or_else(|_| TcpListener::bind(("0.0.0.0", 0)))
-            .map_err(|e| Error::new(format!("could not open a port: {e}")))?;
-        listener.set_nonblocking(true).ok();
+        let failed = |e: std::io::Error| Error::new(format!("could not open a port: {e}"));
+        let mut listeners = Vec::new();
+        match TcpListener::bind(("::", 0)) {
+            Ok(v6) => {
+                let port = v6.local_addr().map_err(failed)?.port();
+                listeners.push(v6);
+                // taken already where IPv6 sockets take IPv4 too; else IPv4's own
+                if let Ok(v4) = TcpListener::bind(("0.0.0.0", port)) {
+                    listeners.push(v4);
+                }
+            }
+            Err(_) => listeners.push(TcpListener::bind(("0.0.0.0", 0)).map_err(failed)?),
+        }
+        for l in &listeners {
+            l.set_nonblocking(true).ok();
+        }
         Ok(Door {
-            listener,
+            listeners,
             stop: Arc::new(AtomicBool::new(false)),
         })
     }
 
     pub fn port(&self) -> u16 {
-        self.listener.local_addr().map(|a| a.port()).unwrap_or(0)
+        self.listeners[0]
+            .local_addr()
+            .map(|a| a.port())
+            .unwrap_or(0)
     }
 
     /// Stops [`Door::wait`] from another thread.
@@ -315,17 +331,18 @@ impl Door {
             if self.stop.load(Ordering::SeqCst) {
                 return Ok(None);
             }
-            match self.listener.accept() {
-                Ok((s, a)) => {
-                    s.set_nonblocking(false).ok();
-                    s.set_nodelay(true).ok();
-                    return Ok(Some((s, a)));
+            for l in &self.listeners {
+                match l.accept() {
+                    Ok((s, a)) => {
+                        s.set_nonblocking(false).ok();
+                        s.set_nodelay(true).ok();
+                        return Ok(Some((s, a)));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(Error::new(format!("could not accept: {e}"))),
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(e) => return Err(Error::new(format!("could not accept: {e}"))),
             }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }
