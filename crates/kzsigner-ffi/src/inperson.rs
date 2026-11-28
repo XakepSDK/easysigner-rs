@@ -689,15 +689,24 @@ impl Connection {
 #[uniffi::export]
 impl Connection {
     /// A connected TCP socket the app made (over Wi-Fi Aware): its file descriptor, which
-    /// this now owns and closes.
-    #[cfg(unix)]
+    /// this now owns and closes. Android only (an error elsewhere).
     #[uniffi::constructor]
-    pub fn from_fd(fd: i32) -> Arc<Connection> {
-        use std::os::fd::FromRawFd;
-        // SAFETY: the app hands over a connected socket it detached and no longer uses
-        let s = unsafe { std::net::TcpStream::from_raw_fd(fd) };
-        s.set_nodelay(true).ok();
-        Connection::new(Box::new(s), None)
+    pub fn from_fd(fd: i32) -> Result<Arc<Connection>, MeetError> {
+        #[cfg(unix)]
+        {
+            use std::os::fd::FromRawFd;
+            // SAFETY: the app hands over a connected socket it detached and no longer uses
+            let s = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+            s.set_nodelay(true).ok();
+            Ok(Connection::new(Box::new(s), None))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = fd;
+            Err(MeetError::Failed {
+                detail: "sockets by file descriptor are Android's".into(),
+            })
+        }
     }
 
     /// Bytes received so far, over Bluetooth (for progress); None over the network.
