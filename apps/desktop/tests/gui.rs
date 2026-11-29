@@ -669,6 +669,92 @@ fn your_keys_language_and_about() {
     t.see("Add key");
 }
 
+#[test]
+fn my_documents_keeps_the_newest_copy() {
+    let mut t = start("documents");
+    t.click("My documents");
+    assert_eq!(t.app().screen, Screen::Documents);
+    t.see("Documents you sign appear here.");
+    all_named(&t, "my documents, empty");
+    t.shot("documents-empty");
+    t.h.key_press(egui::Key::Escape);
+    t.h.run_steps(2);
+    t.add_carol();
+
+    // a document nobody signed: not kept when opened; kept once signed
+    t.open("doc.txt");
+    assert!(t.app().saved.is_empty());
+    t.sign("Sign");
+    let first = t.signed_path();
+    t.settle();
+    assert_eq!(t.app().saved.len(), 1, "{:?}", t.app().saved);
+    assert_eq!(t.app().saved[0].signers.len(), 1);
+    t.click("Done");
+
+    // opened again: the same row
+    let first_name = first.file_name().unwrap().to_string_lossy().into_owned();
+    t.open(&first_name);
+    t.settle();
+    assert_eq!(t.app().saved.len(), 1);
+    t.h.key_press(egui::Key::Escape);
+    t.h.run_steps(2);
+
+    // a .cms signed with this key before: kept when opened; one more signature makes the
+    // newer copy, in the same row
+    t.open("act.txt.cms");
+    t.settle();
+    assert_eq!(t.app().saved.len(), 2, "{:?}", t.app().saved);
+    t.sign("Add my signature");
+    let both = t.signed_path();
+    t.settle();
+    assert_eq!(t.app().saved.len(), 2, "{:?}", t.app().saved);
+    assert_eq!(t.app().saved[0].signers.len(), 2);
+    t.click("Done");
+
+    // a file signed elsewhere with this key is kept when checked
+    t.dialogs.next(t.files.join("contract-signed.pdf"));
+    t.click("Check a signature");
+    t.settle();
+    assert_eq!(t.app().saved.len(), 3, "{:?}", t.app().saved);
+    t.h.key_press(egui::Key::Escape);
+    t.h.run_steps(2);
+
+    t.click("My documents");
+    t.see("You signed on");
+    all_named(&t, "my documents");
+    t.shot("documents");
+    let row = t
+        .app()
+        .saved
+        .iter()
+        .find(|d| d.signers.len() == 2)
+        .unwrap()
+        .clone();
+    let date = kzsigner_desktop::gui::text::date(row.my_signed_ms.unwrap());
+    t.click(&format!("{}, You signed on {date}", row.name));
+    assert_eq!(t.app().screen, Screen::Check);
+    assert_eq!(t.verdict(), Verdict::Valid);
+    t.see("Both signatures are valid");
+    t.see("Remove from My documents");
+    assert!(!t.has("Add my signature"), "signed already");
+    all_named(&t, "check, kept document");
+    t.shot("documents-check");
+
+    // a copy out, then off the list
+    let copy = t.files.join("kept-copy.cms");
+    t.dialogs.next(&copy);
+    t.click("Save a copy");
+    assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(&both).unwrap());
+    t.click("Remove from My documents");
+    t.see("Remove this document?");
+    t.click("Keep it");
+    assert_eq!(t.app().saved.len(), 3);
+    t.click("Remove from My documents");
+    t.click("Remove");
+    assert_eq!(t.app().screen, Screen::Documents);
+    assert_eq!(t.app().saved.len(), 2);
+}
+
 /// Nothing sticks out of the window's right edge (no sideways scrolling).
 #[track_caller]
 fn fits(t: &Test, screen: &str) {
