@@ -111,6 +111,9 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     /** A key file opened with the app (Open with, Share), waiting for its password. */
     var incoming by mutableStateOf<KeyFile?>(null)
 
+    /** Done once the vault is read (or can't be): My documents needs its keys. */
+    private val vaultRead = kotlinx.coroutines.CompletableDeferred<Unit>()
+
     init {
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
@@ -126,11 +129,12 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                         screenLock = lock
                         keys = k
                     }
-                    documents.refresh()
                 } catch (e: CoreException) {
                     withContext(Dispatchers.Main) { broken = true }
                 }
             }
+            vaultRead.complete(Unit)
+            documents.start()
         }
     }
 
@@ -199,7 +203,10 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 
     /** A file opened or checked here goes to My documents when the owner signed it. */
     private fun keepIfMine(name: String, bytes: ByteArray) {
-        viewModelScope.launch { documents.keep(name, bytes) }
+        viewModelScope.launch {
+            vaultRead.await()
+            documents.keep(name, bytes)
+        }
     }
 
     /** Opens kept document [doc] on the Check screens; false when its file is gone. */

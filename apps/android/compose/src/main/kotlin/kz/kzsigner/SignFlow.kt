@@ -69,7 +69,14 @@ class SignFlow(
         val d = document ?: throw SignException.Failed("no document")
         val s = withContext(io) { k.sign(keyId, d.name, d.bytes, password, prompt, lang) }
         signed = s
-        kept(s.name, s.bytes)
+        // the signature is made: keeping a copy that fails doesn't make it fail
+        try {
+            kept(s.name, s.bytes)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // the list just misses it; opening the signed file again adds it
+        }
         return s
     }
 }

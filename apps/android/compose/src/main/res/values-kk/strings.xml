@@ -280,7 +280,7 @@
     <string name="status_waiting">Соңғы көшірмені күтуде</string>
     <string name="status_everyone">Барлығы қол қойды</string>
     <string name="documents_more">+%1$d</string>
-    <string name="remove_document">«Менің құжаттарымнан» өшіру</string>
-    <string name="remove_document_title">Бұл құжатты өшіру керек пе?</string>
-    <string name="remove_document_body">Ол тек осы телефоннан өшеді. Жіберілген көшірмелер алушыларда қалады.</string>
+    <string name="remove_document">«Менің құжаттарымнан» жою</string>
+    <string name="remove_document_title">Бұл құжатты жою керек пе?</string>
+    <string name="remove_document_body">Ол тек осы телефоннан жойылады. Жіберілген көшірмелер алушыларда қалады.</string>
 </resources>

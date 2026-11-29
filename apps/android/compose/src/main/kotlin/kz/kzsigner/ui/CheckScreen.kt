@@ -148,7 +148,11 @@ fun CheckScreen(model: AppModel, onBack: () -> Unit, onDetails: () -> Unit, onRe
             onBack,
             buttons = {
                 MainButton(stringResource(R.string.choose_document), { pickOriginal.launch(arrayOf("*/*")) })
-                SecondButton(stringResource(R.string.check_another), onAnother)
+                if (file.saved != null) {
+                    SecondButton(stringResource(R.string.send)) { Files.send(context, file.name, file.bytes) }
+                } else {
+                    SecondButton(stringResource(R.string.check_another), onAnother)
+                }
             }
         ) {
             Outcome(
@@ -158,6 +162,7 @@ fun CheckScreen(model: AppModel, onBack: () -> Unit, onDetails: () -> Unit, onRe
                 Tone.GREY
             )
             if (c.signers.isNotEmpty()) SignerList(c, showState = false)
+            file.saved?.let { RemoveSaved(model, it, onBack) }
         }
 
         Verdict.VALID -> Screen(
@@ -218,7 +223,10 @@ fun CheckScreen(model: AppModel, onBack: () -> Unit, onDetails: () -> Unit, onRe
 
         Verdict.UNKNOWN -> Screen(
             onBack,
-            buttons = { MainButton(stringResource(R.string.check_again), { scope.launch { model.checking.check(lang) } }) }
+            buttons = {
+                MainButton(stringResource(R.string.check_again), { scope.launch { model.checking.check(lang) } })
+                if (file.saved != null) SecondButton(stringResource(R.string.send)) { Files.send(context, file.name, file.bytes) }
+            }
         ) {
             Outcome(R.drawable.ic_clock, stringResource(R.string.unknown_title), stringResource(R.string.unknown_body), Tone.WARN)
             Grey(stringResource(R.string.unknown_next))

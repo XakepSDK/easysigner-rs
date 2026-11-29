@@ -29,6 +29,9 @@ interface Shelf {
 
     /** The owner's signature [signatureId] was accepted in [meeting]: a row waiting for the final copy. */
     fun waitFor(meeting: String, signatureId: String, name: String, lawyer: String)
+
+    /** [meeting] ended before everyone signed (null: every one, as when the app starts). */
+    fun meetingClosed(meeting: String?)
 }
 
 /** The core's [DocStore], over the saved keys in [vault] (null before it is read: nothing is kept). */
@@ -47,6 +50,8 @@ class NativeShelf(private val library: DocStore, private val vault: () -> Vault?
     override fun waitFor(meeting: String, signatureId: String, name: String, lawyer: String) {
         library.waitFor(meeting, signatureId, name, lawyer)
     }
+
+    override fun meetingClosed(meeting: String?) = library.meetingClosed(meeting)
 }
 
 /** What signing in person tells My documents. */
@@ -56,6 +61,9 @@ interface MeetingNotes {
 
     /** The lawyer accepted this phone's signature. */
     suspend fun accepted(meeting: String, signatureId: String, name: String, lawyer: String)
+
+    /** The lawyer left [meeting] before everyone signed. */
+    suspend fun closed(meeting: String)
 }
 
 /** Nothing is noted (the tests that don't look at My documents). */
@@ -63,6 +71,8 @@ object NoNotes : MeetingNotes {
     override suspend fun meeting(meeting: String, name: String, bytes: ByteArray, finished: Boolean) = Unit
 
     override suspend fun accepted(meeting: String, signatureId: String, name: String, lawyer: String) = Unit
+
+    override suspend fun closed(meeting: String) = Unit
 }
 
 /**
@@ -76,6 +86,12 @@ class MyDocuments(private val shelf: Shelf, private val io: CoroutineContext) : 
 
     suspend fun refresh() {
         docs = withContext(io) { shelf.list() }
+    }
+
+    /** At app start: no meeting is open any more, then the list. */
+    suspend fun start() {
+        withContext(io) { shelf.meetingClosed(null) }
+        refresh()
     }
 
     /** Keeps a file signed here, opened, or checked, when it has the owner's signature. */
@@ -92,6 +108,11 @@ class MyDocuments(private val shelf: Shelf, private val io: CoroutineContext) : 
 
     override suspend fun accepted(meeting: String, signatureId: String, name: String, lawyer: String) {
         withContext(io) { shelf.waitFor(meeting, signatureId, name, lawyer) }
+        refresh()
+    }
+
+    override suspend fun closed(meeting: String) {
+        withContext(io) { shelf.meetingClosed(meeting) }
         refresh()
     }
 

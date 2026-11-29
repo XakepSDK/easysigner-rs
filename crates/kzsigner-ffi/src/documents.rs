@@ -65,6 +65,8 @@ pub enum Kept {
     Newer { id: String },
     /// The kept copy has every signature this one has.
     AlreadyKept { id: String },
+    /// It could not be written (a full disk): nothing changed.
+    Failed,
 }
 
 /// The kept documents, in a folder of the app's own.
@@ -110,6 +112,7 @@ impl DocStore {
     /// The kept documents, the most recently kept first.
     pub fn list(&self) -> Vec<SavedDoc> {
         let _g = self.guard();
+        self.sweep();
         let mut v: Vec<SavedDoc> = self
             .entries()
             .into_iter()
@@ -139,7 +142,9 @@ impl DocStore {
 
     /// Keeps `bytes`, a file named `name` (signed here, opened or checked), when one of its
     /// signatures was made with a key in `vault`: as a new row, or in place of a kept copy
-    /// that has fewer signatures. Offline: signatures are read, not checked.
+    /// that has fewer signatures. Offline: only signatures whose value checks against what
+    /// they sign count (whether NCA vouches for the signer is the Check screen's job), so a
+    /// changed file never replaces a good copy.
     pub fn keep(&self, vault: Arc<Vault>, name: String, bytes: Vec<u8>) -> Kept {
         let found = read(&vault, &bytes);
         if !found.mine {
@@ -171,6 +176,20 @@ impl DocStore {
         };
         let _g = self.guard();
         self.put(&name, &bytes, found, Some(&meeting), Some(status))
+    }
+
+    /// The meeting `meeting` ended before everyone signed (the lawyer left it): its row is
+    /// an ordinary signed document from now on. None: every meeting (none is open when the
+    /// app starts).
+    pub fn meeting_closed(&self, meeting: Option<String>) {
+        let _g = self.guard();
+        for (id, mut m) in self.entries() {
+            let this = meeting.is_none() || m.meeting == meeting;
+            if this && m.status == DocStatus::InPerson {
+                m.status = DocStatus::Signed;
+                let _ = self.write_meta(&id, &m);
+            }
+        }
     }
 
     /// The lawyer accepted the owner's signature `signature_id` in meeting `meeting`, on the
@@ -224,6 +243,27 @@ impl DocStore {
 
     fn meta_path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{id}.meta"))
+    }
+
+    /// Removes what a write cut short left: temporary files, and files no row points to.
+    fn sweep(&self) {
+        let Ok(rd) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let stray = match name.rsplit_once('.') {
+                Some((_, ext)) if ext.starts_with("tmp") => true,
+                Some((id, "doc")) => valid_id(id) && !self.meta_path(id).exists(),
+                _ => false,
+            };
+            if stray {
+                let _ = fs::remove_file(&p);
+            }
+        }
     }
 
     /// Every row whose `.meta` reads.
@@ -286,57 +326,115 @@ impl DocStore {
                 .find(|(_, m)| m.status != DocStatus::Waiting && f.sigs.is_subset(&m.sigs))
         };
         let target = same.or_else(older).or_else(has_all);
-        let t = now();
-        match target {
-            None => {
-                let id = new_id();
-                let m = Meta {
-                    name: name.to_string(),
-                    status: status.unwrap_or(DocStatus::Signed),
-                    meeting: meeting.map(str::to_string),
-                    lawyer: None,
-                    mine_ms: f.mine_ms,
-                    updated_ms: t,
-                    sigs: f.sigs,
-                    signers: f.signers,
-                };
-                match self.write(&id, &m, bytes) {
-                    Ok(()) => Kept::Added { id },
-                    Err(_) => Kept::NotMine,
+        let id = match target {
+            None => self.add(name, bytes, f, meeting, status),
+            Some((id, old)) => self.replace(id, old, bytes, f, meeting, status, same.is_some()),
+        };
+        // a copy that has every signature of other rows takes their place too (copies
+        // signed apart, then joined)
+        if let Kept::Added { id } | Kept::Newer { id } = &id {
+            let kept: BTreeSet<String> = self
+                .entries()
+                .into_iter()
+                .find(|(i, _)| i == id)
+                .map(|(_, m)| m.sigs)
+                .unwrap_or_default();
+            for (other, m) in &entries {
+                if other != id
+                    && m.status != DocStatus::Waiting
+                    && m.meeting.is_none()
+                    && !m.sigs.is_empty()
+                    && m.sigs.is_subset(&kept)
+                    && m.sigs.len() < kept.len()
+                {
+                    let _ = fs::remove_file(self.meta_path(other));
+                    let _ = fs::remove_file(self.doc_path(other));
                 }
             }
-            Some((id, old)) => {
-                let id = id.clone();
-                let waiting = old.status == DocStatus::Waiting;
-                // a newer copy has every kept signature and more; a waiting row takes the
-                // first copy with the owner's signature in it; a meeting's own copy may add
-                // none and still be newer (its archive timestamp at the end)
-                let newer = old.sigs.is_subset(&f.sigs)
-                    && (old.sigs.len() < f.sigs.len() || waiting || same.is_some());
-                if !newer {
-                    return Kept::AlreadyKept { id };
-                }
-                let m = Meta {
-                    // a waiting row's name is the one the lawyer gave; a later copy keeps the
-                    // name it was first kept under
-                    name: old.name.clone(),
-                    status: match (status, old.status) {
-                        (Some(s), _) => s,
-                        (None, DocStatus::Waiting) => DocStatus::Signed,
-                        (None, s) => s,
-                    },
-                    meeting: old.meeting.clone().or(meeting.map(str::to_string)),
-                    lawyer: if waiting { None } else { old.lawyer.clone() },
-                    mine_ms: f.mine_ms.or(old.mine_ms),
-                    updated_ms: t,
-                    sigs: f.sigs,
-                    signers: f.signers,
-                };
-                match self.write(&id, &m, bytes) {
-                    Ok(()) => Kept::Newer { id },
-                    Err(_) => Kept::AlreadyKept { id },
-                }
+        }
+        id
+    }
+
+    fn add(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        f: Found,
+        meeting: Option<&str>,
+        status: Option<DocStatus>,
+    ) -> Kept {
+        let id = new_id();
+        let m = Meta {
+            name: name.to_string(),
+            status: status.unwrap_or(DocStatus::Signed),
+            meeting: meeting.map(str::to_string),
+            lawyer: None,
+            mine_ms: f.mine_ms,
+            updated_ms: now(),
+            sigs: f.sigs,
+            signers: f.signers,
+        };
+        match self.write(&id, &m, bytes) {
+            Ok(()) => Kept::Added { id },
+            Err(_) => {
+                let _ = fs::remove_file(self.doc_path(&id));
+                Kept::Failed
             }
+        }
+    }
+
+    /// Puts `bytes` in place of row `id` (`old`) when it is newer.
+    #[allow(clippy::too_many_arguments)]
+    fn replace(
+        &self,
+        id: &str,
+        old: &Meta,
+        bytes: &[u8],
+        f: Found,
+        meeting: Option<&str>,
+        status: Option<DocStatus>,
+        same_meeting: bool,
+    ) -> Kept {
+        let id = id.to_string();
+        let waiting = old.status == DocStatus::Waiting;
+        if !old.sigs.is_subset(&f.sigs) {
+            return Kept::AlreadyKept { id };
+        }
+        let more = old.sigs.len() < f.sigs.len();
+        // a meeting's own copy may add no signature and still be newer (its archive
+        // timestamp at the end), but a finished meeting never steps back
+        let meeting_newer = same_meeting
+            && !(old.status == DocStatus::Everyone && status == Some(DocStatus::InPerson))
+            && (status != Some(old.status)
+                || fs::read(self.doc_path(&id)).ok().as_deref() != Some(bytes));
+        if !(more || waiting || meeting_newer) {
+            return Kept::AlreadyKept { id };
+        }
+        let new_status = match (status, old.status) {
+            (Some(s), _) => s,
+            (None, DocStatus::Waiting) => DocStatus::Signed,
+            (None, s) => s,
+        };
+        let m = Meta {
+            // a waiting row's name is the one the lawyer gave; a later copy keeps the name it
+            // was first kept under
+            name: old.name.clone(),
+            // more signatures from elsewhere don't step a finished meeting back either
+            status: if old.status == DocStatus::Everyone && new_status == DocStatus::InPerson {
+                DocStatus::Everyone
+            } else {
+                new_status
+            },
+            meeting: old.meeting.clone().or(meeting.map(str::to_string)),
+            lawyer: if waiting { None } else { old.lawyer.clone() },
+            mine_ms: f.mine_ms.or(old.mine_ms),
+            updated_ms: now(),
+            sigs: f.sigs,
+            signers: f.signers,
+        };
+        match self.write(&id, &m, bytes) {
+            Ok(()) => Kept::Newer { id },
+            Err(_) => Kept::Failed,
         }
     }
 
@@ -396,7 +494,8 @@ fn read(vault: &Vault, bytes: &[u8]) -> Found {
         .map(|e| e.cert().der.clone())
         .collect();
     let mut signers: Vec<SignedBy> = vec![];
-    for s in &rep.signers {
+    // only signatures that check: a changed file keeps the old signature values
+    for s in rep.signers.iter().filter(|s| s.signature_ok) {
         if let Some(id) = &s.signature_id {
             f.sigs.insert(id.clone());
         }

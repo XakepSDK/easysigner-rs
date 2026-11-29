@@ -192,6 +192,8 @@ class InPersonFlow(
 
     /** Leaves the meeting: a signer at the phone is cut off, nothing more is signed. */
     fun close() {
+        val left = meeting.takeIf { finished == null }
+        if (left != null) scope.launch(main) { notes.closed(withContext(io) { left.id() }) }
         round?.close()
         round = null
         radios.unhost()
@@ -241,6 +243,9 @@ class InPersonFlow(
         private set
     var title by mutableStateOf<String?>(null)
         private set
+
+    /** The documents' titles by meeting, for the final copy's name when scanning again. */
+    private val titles = mutableMapOf<String, String>()
 
     /**
      * Connects to the phone that showed [code] and shows its request, as key [keyId]. [online]:
@@ -297,7 +302,9 @@ class InPersonFlow(
         }
         guest = g
         visit = what
-        if (what is Visit.Signed) what.document?.let { notes.meeting(what.meeting, signedPdfName(""), it, true) }
+        if (what is Visit.Signed) {
+            what.document?.let { notes.meeting(what.meeting, signedPdfName(titles[what.meeting] ?: ""), it, true) }
+        }
     }
 
     /** Signs the request and waits for the lawyer's answer. Throws SignException. */
@@ -306,7 +313,10 @@ class InPersonFlow(
         val g = guest ?: throw kz.kzsigner.core.SignException.Failed("not connected")
         val mine = visits
         val o = withContext(io) { v.signVisit(g, password, prompt, lang) }
-        if (o.accepted) notes.accepted(o.meeting, o.signatureId, signedPdfName(title ?: ""), host ?: "")
+        if (o.accepted) {
+            titles[o.meeting] = title ?: ""
+            notes.accepted(o.meeting, o.signatureId, signedPdfName(title ?: ""), host ?: "")
+        }
         if (mine == visits) outcome = o
         return o
     }

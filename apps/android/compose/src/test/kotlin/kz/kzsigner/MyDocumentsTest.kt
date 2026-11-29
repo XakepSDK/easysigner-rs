@@ -46,6 +46,14 @@ private class FakeShelf : Shelf {
     override fun waitFor(meeting: String, signatureId: String, name: String, lawyer: String) {
         row(meeting, name, DocStatus.WAITING, null)
     }
+
+    override fun meetingClosed(meeting: String?) {
+        for ((id, r) in rows.toList()) {
+            if ((meeting == null || id == meeting) && r.first.status == DocStatus.IN_PERSON) {
+                rows[id] = r.first.copy(status = DocStatus.SIGNED) to r.second
+            }
+        }
+    }
 }
 
 class MyDocumentsTest {
@@ -80,6 +88,11 @@ class MyDocumentsTest {
         assertEquals(DocStatus.EVERYONE, d.docs?.single()?.status)
         d.meeting("m2", "Akt-signed.pdf", byteArrayOf(4), false)
         assertEquals(listOf(DocStatus.IN_PERSON, DocStatus.EVERYONE), d.docs?.map { it.status })
+        d.closed("m2")
+        assertEquals(listOf(DocStatus.SIGNED, DocStatus.EVERYONE), d.docs?.map { it.status })
+        d.meeting("m3", "Akt-signed.pdf", byteArrayOf(5), false)
+        d.start()
+        assertEquals("the app started again: no meeting is open", 0, d.docs?.count { it.status == DocStatus.IN_PERSON })
     }
 
     @Test
