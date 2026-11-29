@@ -116,6 +116,19 @@ impl App {
         {
             self.start_check(&ctx, f);
         }
+        ui.add_space(4.0);
+        if big_choice(
+            ui,
+            Icon::Folder,
+            t("My documents"),
+            t("Everything you signed, with everyone's signatures"),
+            false,
+        )
+        .clicked()
+        {
+            self.reload_docs();
+            self.screen = Screen::Documents;
+        }
         ui.add_space(12.0);
         ui.horizontal_wrapped(|ui| {
             icons::show(ui, Icon::Download, 20.0, ui::MUTED);

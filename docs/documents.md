@@ -47,7 +47,15 @@ name, the status, the meeting's id, the signature hashes and the signers, so the
 without checking every file). No encryption of our own (the KNB EDS-only exemption, see
 notes/decentralized-sync.md). Each file is written to a temporary name first, then renamed.
 
+## The desktop window
+
+The same store, in the data folder next to the keys (`documents/`). Home has a third choice,
+My documents; a row opens on the Check screen, with Save a copy and Remove from My documents
+(no Add my signature: it is signed already). A file signed, opened or checked in the window
+is kept the same way as on the phone. The window doesn't sign in person, so its rows are
+Signed (or Everyone signed for a final copy opened there).
+
 ## Later
 
-- Export all (moving to a new phone), and the desktop window's list.
+- Export all (moving to a new phone).
 - Automatic delivery of later signatures (decentralized-sync.md).

@@ -9,12 +9,13 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use eframe::egui::{self, RichText};
 use kzsigner::i18n::{self, Lang};
-use kzsigner_ffi::{Checked, Doc, KeyInfo, Nca, Signed, Vault};
+use kzsigner_ffi::{Checked, Doc, DocStore, KeyInfo, Nca, SavedDoc, Signed, Vault};
 
 use crate::icons::{self, Icon};
 
 mod check;
 pub mod chip;
+pub mod documents;
 mod files;
 pub mod home;
 mod sign;
@@ -153,6 +154,7 @@ pub enum Screen {
     Sign,
     Signed,
     Check,
+    Documents,
 }
 
 /// Work done off the window's thread.
@@ -161,6 +163,7 @@ enum Msg {
     Signed(u64, Result<Signed, kzsigner_ffi::SignError>),
     Checked(u64, Box<Checked>),
     View(Result<PathBuf, String>),
+    Kept(kzsigner_ffi::Kept),
 }
 
 /// The Add key screen.
@@ -217,6 +220,10 @@ pub struct CheckState {
     pub result: Option<Checked>,
     pub details: bool,
     request: u64,
+    /// A document from My documents: its id there.
+    pub saved: Option<String>,
+    /// "Remove from My documents" was pressed: waiting for the confirmation.
+    pub confirm_forget: bool,
 }
 
 pub struct App {
@@ -244,6 +251,10 @@ pub struct App {
     /// The language chosen in the window; None: the computer's.
     pub chosen_lang: Option<Lang>,
     styled: bool,
+    /// My documents' store (None: its folder can't be made).
+    docs: Option<Arc<DocStore>>,
+    /// My documents, newest first.
+    pub saved: Vec<SavedDoc>,
 }
 
 /// Files bigger than this are not read into memory to sign or check.
@@ -260,6 +271,9 @@ impl App {
                     .map_err(|e| e.to_string())
             });
         let (tx, rx) = channel();
+        let docs = Some(DocStore::new(
+            dir.join("documents").to_string_lossy().into_owned(),
+        ));
         let mut app = App {
             nca,
             vault,
@@ -280,8 +294,15 @@ impl App {
             pending_open: None,
             chosen_lang: i18n::saved(),
             styled: false,
+            docs,
+            saved: vec![],
         };
         app.reload_keys();
+        if let Some(d) = &app.docs {
+            // no meeting is open in a window that just started (the phone's, copied here)
+            d.meeting_closed(None);
+        }
+        app.reload_docs();
         app
     }
 
@@ -384,6 +405,7 @@ impl App {
                                 Screen::Sign => self.sign_screen(ui, wide),
                                 Screen::Signed => self.signed_screen(ui),
                                 Screen::Check => self.check_screen(ui, wide),
+                                Screen::Documents => self.documents_screen(ui),
                             }
                             ui.add_space(24.0);
                         });
@@ -492,11 +514,11 @@ impl App {
                 self.sign = None;
                 Screen::Home
             }
-            Screen::Check => {
-                self.check = None;
-                Screen::Home
-            }
-            Screen::Keys => Screen::Home,
+            Screen::Check => match self.check.take() {
+                Some(CheckState { saved: Some(_), .. }) => Screen::Documents,
+                _ => Screen::Home,
+            },
+            Screen::Keys | Screen::Documents => Screen::Home,
         };
         true
     }
@@ -533,6 +555,7 @@ impl App {
             self.start_check_with(ctx, path, name, bytes);
             return;
         }
+        self.keep(ctx, name.clone(), bytes.clone());
         self.start_sign_with(path, name, bytes, doc);
     }
 
@@ -582,7 +605,14 @@ impl App {
     fn handle(&mut self, ctx: &egui::Context, m: Msg) {
         match m {
             Msg::KeyAdded(r) => self.key_added(ctx, r),
-            Msg::Signed(id, r) => self.signed_answer(id, r),
+            Msg::Signed(id, r) => {
+                // every signature made here goes to My documents
+                if let Ok(s) = &r {
+                    self.keep(ctx, s.name.clone(), s.bytes.clone());
+                }
+                self.signed_answer(id, r);
+            }
+            Msg::Kept(k) => self.kept(k),
             Msg::Checked(id, r) => {
                 if let Some(c) = &mut self.check
                     && c.request == id

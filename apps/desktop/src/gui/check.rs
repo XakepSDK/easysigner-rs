@@ -190,9 +190,15 @@ impl App {
             result: None,
             details: false,
             request: 0,
+            saved: None,
+            confirm_forget: false,
         });
         self.screen = Screen::Check;
         self.recheck(ctx);
+        // a file someone sent back with more signatures: the newer copy in My documents
+        let c = self.check.as_ref().unwrap();
+        let (name, bytes) = (c.name.clone(), c.bytes.to_vec());
+        self.keep(ctx, name, bytes);
     }
 
     /// The document a detached .cms signs.
@@ -379,10 +385,37 @@ impl App {
                     act = Some(Act::Details);
                 }
             }
-            if ui::text_button(ui, t("Check another file")).clicked() {
+            if c_saved(self) {
+                if ui::second_button(ui, t("Save a copy")).clicked() {
+                    act = Some(Act::SaveCopy);
+                }
+            } else if ui::text_button(ui, t("Check another file")).clicked() {
                 act = Some(Act::Another);
             }
         });
+        if c_saved(self) {
+            ui.add_space(6.0);
+            if self.check.as_ref().is_some_and(|c| c.confirm_forget) {
+                ui::notice(
+                    ui,
+                    Tone::Warn,
+                    t("Remove this document?"),
+                    t(
+                        "It goes from this computer only. Copies you sent stay with the people you sent them to.",
+                    ),
+                );
+                ui.horizontal(|ui| {
+                    if ui::second_button(ui, t("Remove")).clicked() {
+                        act = Some(Act::Forget);
+                    }
+                    if ui::text_button(ui, t("Keep it")).clicked() {
+                        act = Some(Act::KeepIt);
+                    }
+                });
+            } else if ui::text_button(ui, t("Remove from My documents")).clicked() {
+                act = Some(Act::AskForget);
+            }
+        }
         match act {
             Some(Act::Again) => self.recheck(&ctx),
             Some(Act::Sign) => {
@@ -395,7 +428,9 @@ impl App {
                 let c = self.check.as_ref().unwrap();
                 let content = Arc::new(r.document.clone().unwrap_or_default());
                 // the file itself when the document is the file (a signed PDF or XML)
-                let path = (content.as_slice() == c.bytes.as_slice()).then(|| c.path.clone());
+                // (a kept document has no file of the person's: a private copy is viewed)
+                let path = (content.as_slice() == c.bytes.as_slice() && c.saved.is_none())
+                    .then(|| c.path.clone());
                 let path = path.or_else(|| {
                     c.original_bytes
                         .as_ref()
@@ -414,6 +449,22 @@ impl App {
                 }
                 return;
             }
+            Some(Act::SaveCopy) => {
+                let c = self.check.as_ref().unwrap();
+                if let Some(p) = self.dialogs.save(Path::new(&c.name))
+                    && let Err(e) = std::fs::write(&p, c.bytes.as_slice())
+                {
+                    self.message = Some((tf("Couldn't save the file: {}", &[&e]), Tone::Bad));
+                }
+            }
+            Some(Act::AskForget) | Some(Act::KeepIt) => {
+                let c = self.check.as_mut().unwrap();
+                c.confirm_forget = act == Some(Act::AskForget);
+            }
+            Some(Act::Forget) => {
+                self.forget();
+                return;
+            }
             None => {}
         }
 
@@ -425,11 +476,16 @@ impl App {
     /// "Add my signature" makes sense: there is a key, and the file takes another signature.
     fn can_join(&self) -> bool {
         let Some(c) = &self.check else { return false };
-        c.original.is_none() && {
+        c.original.is_none() && c.saved.is_none() && {
             let d = kzsigner_ffi::inspect(c.name.clone(), c.bytes.to_vec());
             d.output != kzsigner_ffi::Output::Cannot
         }
     }
+}
+
+/// The file checked is one from My documents.
+fn c_saved(app: &App) -> bool {
+    app.check.as_ref().is_some_and(|c| c.saved.is_some())
 }
 
 fn c_details(app: &App) -> bool {
@@ -444,7 +500,12 @@ struct Next {
     open: bool,
 }
 
+#[derive(PartialEq, Eq, Clone, Copy)]
 enum Act {
+    SaveCopy,
+    AskForget,
+    KeepIt,
+    Forget,
     Again,
     Sign,
     Open,
