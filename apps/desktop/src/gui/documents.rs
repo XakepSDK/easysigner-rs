@@ -117,7 +117,12 @@ impl App {
                 // waiting for a signing in person's final copy: only the phone gets it
                 continue;
             }
-            let r = ui::card_button(ui, &d.name, |ui| {
+            // two documents may have one name: the label says when, the id which
+            let label = match d.my_signed_ms {
+                Some(ms) => format!("{}, {}", d.name, tf("You signed on {}", &[&text::date(ms)])),
+                None => d.name.clone(),
+            };
+            let r = ui::card_button_id(ui, &d.id, &label, |ui| {
                 ui.horizontal(|ui| {
                     icons::show(ui, Icon::File, 26.0, ui::ACCENT);
                     ui.vertical(|ui| {

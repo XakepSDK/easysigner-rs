@@ -265,6 +265,16 @@ pub fn card_button(
     label: &str,
     add: impl FnOnce(&mut egui::Ui),
 ) -> egui::Response {
+    card_button_id(ui, label, label, add)
+}
+
+/// [`card_button`] for cards whose labels may repeat: `id` tells them apart.
+pub fn card_button_id(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    label: &str,
+    add: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
     let r = egui::Frame::new()
         .stroke(Stroke::new(1.5, BORDER))
         .fill(SURFACE)
@@ -277,7 +287,7 @@ pub fn card_button(
         .response;
     let resp = ui.interact(
         r.rect,
-        ui.make_persistent_id(("card", label)),
+        ui.make_persistent_id(("card", id)),
         egui::Sense::click(),
     );
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));

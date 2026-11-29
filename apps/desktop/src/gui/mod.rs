@@ -605,13 +605,7 @@ impl App {
     fn handle(&mut self, ctx: &egui::Context, m: Msg) {
         match m {
             Msg::KeyAdded(r) => self.key_added(ctx, r),
-            Msg::Signed(id, r) => {
-                // every signature made here goes to My documents
-                if let Ok(s) = &r {
-                    self.keep(ctx, s.name.clone(), s.bytes.clone());
-                }
-                self.signed_answer(id, r);
-            }
+            Msg::Signed(id, r) => self.signed_answer(ctx, id, r),
             Msg::Kept(k) => self.kept(k),
             Msg::Checked(id, r) => {
                 if let Some(c) = &mut self.check

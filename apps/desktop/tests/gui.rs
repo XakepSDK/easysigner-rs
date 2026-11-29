@@ -729,9 +729,9 @@ fn my_documents_keeps_the_newest_copy() {
         .iter()
         .find(|d| d.signers.len() == 2)
         .unwrap()
-        .name
         .clone();
-    t.click(&row);
+    let date = kzsigner_desktop::gui::text::date(row.my_signed_ms.unwrap());
+    t.click(&format!("{}, You signed on {date}", row.name));
     assert_eq!(t.app().screen, Screen::Check);
     assert_eq!(t.verdict(), Verdict::Valid);
     t.see("Both signatures are valid");

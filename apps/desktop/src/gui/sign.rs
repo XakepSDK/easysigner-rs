@@ -376,7 +376,12 @@ impl App {
         });
     }
 
-    pub(super) fn signed_answer(&mut self, id: u64, r: Result<Signed, SignError>) {
+    pub(super) fn signed_answer(
+        &mut self,
+        ctx: &egui::Context,
+        id: u64,
+        r: Result<Signed, SignError>,
+    ) {
         let Some(s) = &mut self.sign else { return };
         if s.request != id || self.screen != Screen::Sign {
             return;
@@ -385,6 +390,7 @@ impl App {
             .password
             .chars()
             .any(|c| ('\u{400}'..='\u{4ff}').contains(&c));
+        let kept = r.as_ref().ok().map(|s| (s.name.clone(), s.bytes.clone()));
         s.problem = Some(match r {
             Ok(signed) => {
                 s.password.clear();
@@ -411,6 +417,10 @@ impl App {
                 });
                 self.sign = None;
                 self.screen = Screen::Signed;
+                // a signature made here (and shown) goes to My documents
+                if let Some((name, bytes)) = kept {
+                    self.keep(ctx, name, bytes);
+                }
                 return;
             }
             Err(SignError::NoAnswer) => SignProblem::NoAnswer,
