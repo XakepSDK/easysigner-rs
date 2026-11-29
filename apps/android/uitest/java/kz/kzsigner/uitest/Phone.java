@@ -154,13 +154,18 @@ final class Phone {
         return find(Pattern.compile(".*(" + regex + ").*", Pattern.CASE_INSENSITIVE | Pattern.DOTALL)) != null;
     }
 
+    /** Taps what matches, waiting up to 5 seconds for it (a dialog may still be opening). */
     boolean tap(String regex) {
-        UiObject2 o = find(Pattern.compile(regex, Pattern.CASE_INSENSITIVE));
-        if (o == null) {
-            return false;
+        Pattern p = Pattern.compile(regex, Pattern.CASE_INSENSITIVE);
+        for (int i = 0; i < 10; i++) {
+            UiObject2 o = find(p);
+            if (o != null) {
+                o.click();
+                return true;
+            }
+            sleep(500);
         }
-        o.click();
-        return true;
+        return false;
     }
 
     /**

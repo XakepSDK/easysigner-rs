@@ -580,6 +580,8 @@ fn check_one(
 ) -> SignerReport {
     let mut sr = SignerReport {
         kind: Some("XAdES".into()),
+        signature_id: b64(child(sig, DS, "SignatureValue"))
+            .map(|v| crate::report::signature_id(&v)),
         ..Default::default()
     };
     let Some(c) = signer_cert(sig) else {

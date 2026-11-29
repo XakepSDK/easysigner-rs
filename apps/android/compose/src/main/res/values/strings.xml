@@ -274,4 +274,15 @@
     <string name="visit_copy_title">Your signed copy</string>
     <string name="visit_refused_title">Can\'t sign here</string>
     <string name="scan_again">Scan again</string>
+    <string name="home_documents">My documents</string>
+    <string name="home_documents_body">Everything you signed, with everyone\'s signatures</string>
+    <string name="documents_empty">Documents you sign appear here. When a copy with more signatures reaches you, by QR code or opened in the app, it takes the old one\'s place.</string>
+    <string name="documents_signed_on">You signed on %1$s</string>
+    <string name="status_in_person">Signing in person now</string>
+    <string name="status_waiting">Waiting for the final copy</string>
+    <string name="status_everyone">Everyone signed</string>
+    <string name="documents_more">+%1$d</string>
+    <string name="remove_document">Remove from My documents</string>
+    <string name="remove_document_title">Remove this document?</string>
+    <string name="remove_document_body">It goes from this phone only. Copies you sent stay with the people you sent them to.</string>
 </resources>

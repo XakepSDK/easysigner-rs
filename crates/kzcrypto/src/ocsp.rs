@@ -468,7 +468,11 @@ pub mod testkit {
         });
         let tbs = Tbs {
             version: 2,
-            serial_number: 99,
+            // one per key: a CMS finds each signer's certificate by issuer and serial
+            serial_number: {
+                let h = crate::gost::sha256(&subject.spki);
+                u32::from_be_bytes([0, h[0], h[1], h[2]]) | 0x100
+            },
             signature: alg.clone(),
             issuer: asn1::any(&by.cert.subject).unwrap(),
             validity: Validity::<Raw>::new(time(by.cert.not_before), time(by.cert.not_after)),
@@ -492,7 +496,7 @@ pub mod testkit {
     struct Tbs {
         #[asn1(context_specific = "0", tag_mode = "EXPLICIT")]
         version: u8,
-        serial_number: u8,
+        serial_number: u32,
         signature: spki::AlgorithmIdentifierOwned,
         issuer: Any,
         validity: x509_cert::time::Validity<Raw>,

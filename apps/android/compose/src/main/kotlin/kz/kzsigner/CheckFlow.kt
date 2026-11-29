@@ -7,8 +7,11 @@ import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.withContext
 import kz.kzsigner.core.Checked
 
-/** A file being checked; [original] is the document a detached .cms signs, once chosen. */
-class CheckFile(val name: String, val bytes: ByteArray, val original: ByteArray? = null)
+/**
+ * A file being checked; [original] is the document a detached .cms signs, once chosen; [saved]:
+ * its row in My documents, when opened from there.
+ */
+class CheckFile(val name: String, val bytes: ByteArray, val original: ByteArray? = null, val saved: String? = null)
 
 /** The Check screens' state: the file, and what checking it found. [io] runs the core's calls. */
 class CheckFlow(private val docs: Documents, private val io: CoroutineContext) {
@@ -21,16 +24,16 @@ class CheckFlow(private val docs: Documents, private val io: CoroutineContext) {
         private set
 
     /** Starts checking a file anew. */
-    fun start(name: String, bytes: ByteArray) {
+    fun start(name: String, bytes: ByteArray, saved: String? = null) {
         result = null
-        file = CheckFile(name, bytes)
+        file = CheckFile(name, bytes, saved = saved)
     }
 
     /** The document the detached .cms being checked signs; false when no file is being checked. */
     fun addOriginal(bytes: ByteArray): Boolean {
         val c = file ?: return false
         result = null
-        file = CheckFile(c.name, c.bytes, bytes)
+        file = CheckFile(c.name, c.bytes, bytes, c.saved)
         return true
     }
 

@@ -390,5 +390,6 @@ fn reads_the_egui_apps_vault() {
 }
 
 mod check;
+mod documents;
 mod inperson;
 mod sign;

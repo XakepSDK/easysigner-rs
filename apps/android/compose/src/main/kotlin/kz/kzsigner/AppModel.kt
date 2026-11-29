@@ -18,8 +18,10 @@ import kz.kzsigner.core.AddKeyException
 import kz.kzsigner.core.ChipPrompt
 import kz.kzsigner.core.CoreException
 import kz.kzsigner.core.DocKind
+import kz.kzsigner.core.DocStore
 import kz.kzsigner.core.Keys
 import kz.kzsigner.core.Nca
+import kz.kzsigner.core.SavedDoc
 import kz.kzsigner.core.Unlock
 import kz.kzsigner.core.Vault
 
@@ -67,8 +69,14 @@ class AppModel(app: Application) : AndroidViewModel(app) {
 
     private val docs: Documents = NativeDocuments { nca }
 
+    /** My documents: every document signed with a saved key, newest copy (files/documents/). */
+    val documents = MyDocuments(
+        NativeShelf(DocStore(File(app.filesDir, "documents").path)) { (store as? NativeKeys)?.vault },
+        Dispatchers.IO
+    )
+
     /** The document being signed, and its signed copy. */
-    val signing = SignFlow(docs, Dispatchers.IO) { store }
+    val signing = SignFlow(docs, Dispatchers.IO, { name, bytes -> documents.keep(name, bytes) }) { store }
 
     /** The file on the Check screens, and what checking it found. */
     val checking = CheckFlow(docs, Dispatchers.IO)
@@ -80,7 +88,8 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         Dispatchers.Main,
         { (store as? NativeKeys)?.vault },
         { nca },
-        radios = AndroidRadios(app)
+        radios = AndroidRadios(app),
+        notes = documents
     )
 
     /** The keys, once read; null while reading. */
@@ -102,6 +111,9 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     /** A key file opened with the app (Open with, Share), waiting for its password. */
     var incoming by mutableStateOf<KeyFile?>(null)
 
+    /** Done once the vault is read (or can't be): My documents needs its keys. */
+    private val vaultRead = kotlinx.coroutines.CompletableDeferred<Unit>()
+
     init {
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
@@ -121,6 +133,8 @@ class AppModel(app: Application) : AndroidViewModel(app) {
                     withContext(Dispatchers.Main) { broken = true }
                 }
             }
+            vaultRead.complete(Unit)
+            documents.start()
         }
     }
 
@@ -183,7 +197,23 @@ class AppModel(app: Application) : AndroidViewModel(app) {
             return Opened.KEY
         }
         signing.open(f.name, bytes, info)
+        keepIfMine(f.name, bytes)
         return Opened.DOCUMENT
+    }
+
+    /** A file opened or checked here goes to My documents when the owner signed it. */
+    private fun keepIfMine(name: String, bytes: ByteArray) {
+        viewModelScope.launch {
+            vaultRead.await()
+            documents.keep(name, bytes)
+        }
+    }
+
+    /** Opens kept document [doc] on the Check screens; false when its file is gone. */
+    suspend fun openSaved(doc: SavedDoc): Boolean {
+        val bytes = documents.file(doc.id) ?: return false
+        checking.start(doc.name, bytes, saved = doc.id)
+        return true
     }
 
     /** Reads a file chosen on Home's Check: it goes to [checking]. */
@@ -191,6 +221,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
         val f = readFile(uri, MAX_DOCUMENT)
         val bytes = f.bytes ?: return f.failure()
         checking.start(f.name, bytes)
+        keepIfMine(f.name, bytes)
         return Opened.DOCUMENT
     }
 

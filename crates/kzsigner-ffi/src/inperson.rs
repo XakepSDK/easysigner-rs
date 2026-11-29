@@ -455,6 +455,12 @@ impl Meeting {
     pub fn finished(&self) -> bool {
         self.lawyer.lock().unwrap().finished()
     }
+
+    /// The document's id for this meeting, in hex: what each signer's [`Outcome::meeting`]
+    /// says, so My documents ties the copies together.
+    pub fn id(&self) -> String {
+        kzsigner::hex(&self.lawyer.lock().unwrap().doc_id())
+    }
 }
 
 /// How long a phone that connects has to prove it scanned the QR code (its key, then its
@@ -543,8 +549,12 @@ pub enum Visit {
         number: u32,
     },
     /// You signed already; `document` is the signed copy once everyone has (your own
-    /// signature in it checked), else None: not finished yet.
-    Signed { document: Option<Vec<u8>> },
+    /// signature in it checked), else None: not finished yet. `meeting`: as
+    /// [`Outcome::meeting`].
+    Signed {
+        document: Option<Vec<u8>>,
+        meeting: String,
+    },
     /// The lawyer's phone said no: why, in the core's words.
     Refused { why: String },
 }
@@ -564,6 +574,11 @@ pub struct Reading {
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct Outcome {
     pub accepted: bool,
+    /// The meeting's document id, in hex ([`Meeting::id`]): it ties the final copy to this
+    /// signature in My documents.
+    pub meeting: String,
+    /// The new signature's id (see `kzsigner::report::SignerReport::signature_id`).
+    pub signature_id: String,
 }
 
 /// The signer's side: one visit to the lawyer's phone.
@@ -622,8 +637,9 @@ impl Vault {
                 lawyer_iin: r.lawyer_iin,
                 number: r.slot + 1,
             },
-            Offer::Signed { final_pdf, .. } => Visit::Signed {
+            Offer::Signed { final_pdf, ack, .. } => Visit::Signed {
                 document: final_pdf,
+                meeting: kzsigner::hex(&ack.doc_id),
             },
             Offer::Refused(why) => Visit::Refused { why },
         };
@@ -669,6 +685,8 @@ impl Vault {
             .sign(&key, env, Some(&guest.nca.tsa), Some(&guest.nca.ocsp))
             .map(|o| Outcome {
                 accepted: o.accepted,
+                meeting: kzsigner::hex(&o.ack.doc_id),
+                signature_id: o.signature_id,
             })
             .map_err(|e| {
                 if e.server().is_some() {

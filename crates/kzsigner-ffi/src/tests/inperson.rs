@@ -36,7 +36,7 @@ fn ncas_key_as(p: &str, name: &str) -> Vec<u8> {
 }
 
 /// A vault with one of those keys.
-fn person(test: &str, p: &str) -> (Arc<Vault>, String, Arc<SoftwareGuard>) {
+pub(super) fn person(test: &str, p: &str) -> (Arc<Vault>, String, Arc<SoftwareGuard>) {
     let g = Arc::new(SoftwareGuard::default());
     let v = vault(&dir(test).join("keys.kzs"), &g);
     let id = v
@@ -47,7 +47,7 @@ fn person(test: &str, p: &str) -> (Arc<Vault>, String, Arc<SoftwareGuard>) {
 }
 
 /// The lawyer's screen: accepts or rejects everyone, and notes who came.
-struct Screen {
+pub(super) struct Screen {
     accept: bool,
     seen: Mutex<Vec<String>>,
 }
@@ -69,7 +69,7 @@ impl Desk for Screen {
     }
 }
 
-fn screen(accept: bool) -> Arc<Screen> {
+pub(super) fn screen(accept: bool) -> Arc<Screen> {
     Arc::new(Screen {
         accept,
         seen: Mutex::new(vec![]),
@@ -83,7 +83,16 @@ fn sign_prompt() -> ChipPrompt {
     }
 }
 
-fn meeting(test: &str, nca: &Arc<Nca>) -> (Arc<Meeting>, Arc<SoftwareGuard>) {
+pub(super) fn meeting(test: &str, nca: &Arc<Nca>) -> (Arc<Meeting>, Arc<SoftwareGuard>) {
+    let (m, _, g) = meeting_of(test, nca);
+    (m, g)
+}
+
+/// [`meeting`], with the lawyer's vault.
+pub(super) fn meeting_of(
+    test: &str,
+    nca: &Arc<Nca>,
+) -> (Arc<Meeting>, Arc<Vault>, Arc<SoftwareGuard>) {
     let (v, id, g) = person(test, "keys/alice_gost2015_256.p12");
     let m = v
         .start_meeting(
@@ -96,7 +105,7 @@ fn meeting(test: &str, nca: &Arc<Nca>) -> (Arc<Meeting>, Arc<SoftwareGuard>) {
             "en".into(),
         )
         .unwrap();
-    (m, g)
+    (m, v, g)
 }
 
 /// The QR code for the next signer, with every way in.
@@ -143,7 +152,7 @@ enum Way {
 }
 
 /// One signer's whole visit: scan, read, sign; the lawyer's turn as it ended.
-fn come(
+pub(super) fn come(
     m: &Arc<Meeting>,
     desk: Arc<Screen>,
     v: &Vault,
@@ -215,7 +224,10 @@ fn a_signer_scans_signs_is_accepted_and_collects_the_final_copy() {
     };
     assert_eq!(number, 2);
     assert_eq!(title, "Dogovor.pdf");
-    assert_eq!(outcome, Some(Outcome { accepted: true }));
+    let o = outcome.unwrap();
+    assert!(o.accepted);
+    assert_eq!(o.meeting, m.id());
+    assert_eq!(o.signature_id.len(), 64);
     assert!(matches!(turn, Turn::Signed { .. }), "{turn:?}");
     assert_eq!(desk.seen.lock().unwrap().len(), 2);
     assert_eq!(m.signers().len(), 2);
@@ -239,7 +251,8 @@ fn a_signer_scans_signs_is_accepted_and_collects_the_final_copy() {
     assert_eq!(
         visit,
         Visit::Signed {
-            document: Some(signed.bytes)
+            document: Some(signed.bytes),
+            meeting: m.id()
         }
     );
     assert!(matches!(turn, Turn::Collected { .. }), "{turn:?}");
@@ -254,7 +267,9 @@ fn rejected_offline_and_stopped() {
     // without internet on the signer's phone, NCA is reached through the lawyer's
     let (visit, outcome, turn) = come(&m, screen(false), &v, &id, &nca, false);
     assert!(matches!(visit, Visit::Sign { number: 2, .. }), "{visit:?}");
-    assert_eq!(outcome, Some(Outcome { accepted: false }));
+    let o = outcome.unwrap();
+    assert!(!o.accepted);
+    assert_eq!(o.meeting, m.id());
     assert!(matches!(turn, Turn::Rejected { .. }), "{turn:?}");
     assert_eq!(m.signers().len(), 1, "the lawyer only");
 
@@ -370,11 +385,14 @@ fn signing_over_bluetooth() {
     let (v, id, _) = person("meet-signer4", "keys/bob_gost2015_256.p12");
     let (visit, outcome, turn) = come_by(Way::Ble, &m, screen(true), &v, &id, &nca, true);
     assert!(matches!(visit, Visit::Sign { number: 2, .. }), "{visit:?}");
-    assert_eq!(outcome, Some(Outcome { accepted: true }));
+    assert_eq!(outcome.map(|o| o.accepted), Some(true));
     assert!(matches!(turn, Turn::Signed { .. }), "{turn:?}");
     m.finish().unwrap();
     let (visit, _, turn) = come_by(Way::Ble, &m, screen(true), &v, &id, &nca, false);
-    let Visit::Signed { document: Some(d) } = visit else {
+    let Visit::Signed {
+        document: Some(d), ..
+    } = visit
+    else {
         panic!("{visit:?}")
     };
     assert_eq!(d, m.signed().bytes);

@@ -44,7 +44,7 @@ import kz.kzsigner.hasFingerprint
 
 /** Screen 1: Sign a document, Check a signature, the key chip (to Your keys), and Share. */
 @Composable
-fun HomeScreen(model: AppModel, onKeys: () -> Unit, onAddKey: () -> Unit, onInPerson: () -> Unit = {}) {
+fun HomeScreen(model: AppModel, onKeys: () -> Unit, onAddKey: () -> Unit, onInPerson: () -> Unit = {}, onDocuments: () -> Unit = {}) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val tooBig = stringResource(R.string.too_big)
@@ -168,6 +168,27 @@ fun HomeScreen(model: AppModel, onKeys: () -> Unit, onAddKey: () -> Unit, onInPe
                     Text(stringResource(R.string.home_in_person), fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                     Small(stringResource(R.string.home_in_person_body))
                 }
+            }
+        }
+        Surface(
+            onClick = onDocuments,
+            shape = RoundedCornerShape(20.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                Modifier.padding(20.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(painterResource(R.drawable.ic_file), null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(28.dp))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(stringResource(R.string.home_documents), fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                    Small(stringResource(R.string.home_documents_body))
+                }
+                val n = model.documents.docs?.size ?: 0
+                if (n > 0) Text(n.toString(), fontSize = 18.sp, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
             }
         }
         Spacer(Modifier.size(40.dp))
