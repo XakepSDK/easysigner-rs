@@ -107,6 +107,7 @@ fn check_one(
     let mut sr = SignerReport {
         signing_time: si.signing_time(),
         algorithm: Some(cert::alg_name(&si.sig_alg, Some(&si.digest_alg))),
+        signature_id: Some(crate::report::signature_id(&si.signature)),
         ..Default::default()
     };
     let Some(c) = d.signer_cert(si) else {

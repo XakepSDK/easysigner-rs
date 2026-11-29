@@ -56,7 +56,7 @@ sealed interface Desking {
  * ([join]) and signs there ([sign]). The core does the work; this keeps what the screens show.
  * [io] runs the core's blocking calls, [main] updates the state; [addresses]: this phone's
  * addresses on its networks, for the QR code; [radios]: the ways in besides them (Wi-Fi Aware,
- * Bluetooth).
+ * Bluetooth); [notes]: My documents, told of the document as the meeting goes.
  */
 class InPersonFlow(
     private val scope: CoroutineScope,
@@ -65,7 +65,8 @@ class InPersonFlow(
     private val vault: () -> Vault?,
     private val nca: () -> Nca,
     private val addresses: () -> List<String> = ::localAddresses,
-    private val radios: Radios = NoRadios
+    private val radios: Radios = NoRadios,
+    private val notes: MeetingNotes = NoNotes
 ) {
     // ---- the lawyer's phone ----
 
@@ -106,7 +107,14 @@ class InPersonFlow(
         val m = withContext(io) { v.startMeeting(nca(), keyId, p.name, p.bytes, password, prompt, lang) }
         meeting = m
         signers = m.signers()
+        note(m, false)
         serve(m)
+    }
+
+    /** Tells My documents of the meeting's PDF as it is now. */
+    private suspend fun note(m: Meeting, finished: Boolean) {
+        val (id, s) = withContext(io) { m.id() to m.signed() }
+        notes.meeting(id, s.name, s.bytes, finished)
     }
 
     /** One meeting's showing of QR codes: once closed, nothing it hears changes the screens. */
@@ -140,6 +148,7 @@ class InPersonFlow(
                 if (turn is Turn.Stopped || r.closed) break
                 last = turn
                 signers = withContext(io) { m.signers() }
+                if (turn is Turn.Signed) note(m, false)
             }
         }.also {
             it.invokeOnCompletion {
@@ -177,6 +186,7 @@ class InPersonFlow(
         val s = withContext(io) { m.finish() }
         finished = s
         last = null
+        notes.meeting(withContext(io) { m.id() }, s.name, s.bytes, true)
         return s
     }
 
@@ -287,6 +297,7 @@ class InPersonFlow(
         }
         guest = g
         visit = what
+        if (what is Visit.Signed) what.document?.let { notes.meeting(what.meeting, signedPdfName(""), it, true) }
     }
 
     /** Signs the request and waits for the lawyer's answer. Throws SignException. */
@@ -295,6 +306,7 @@ class InPersonFlow(
         val g = guest ?: throw kz.kzsigner.core.SignException.Failed("not connected")
         val mine = visits
         val o = withContext(io) { v.signVisit(g, password, prompt, lang) }
+        if (o.accepted) notes.accepted(o.meeting, o.signatureId, signedPdfName(title ?: ""), host ?: "")
         if (mine == visits) outcome = o
         return o
     }
@@ -318,6 +330,12 @@ class InPersonFlow(
         reading = null
         outcome = null
     }
+}
+
+/** "Dogovor.pdf" → "Dogovor-signed.pdf", as the core names a signed PDF ("" → "document-signed.pdf"). */
+fun signedPdfName(title: String): String {
+    val stem = if (title.lastIndexOf('.') > 0) title.substringBeforeLast('.') else title
+    return stem.ifEmpty { "document" } + "-signed.pdf"
 }
 
 /** How long the network and Wi-Fi Aware may take before Bluetooth is tried. */

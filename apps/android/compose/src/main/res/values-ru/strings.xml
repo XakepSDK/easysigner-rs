@@ -278,4 +278,15 @@
     <string name="visit_copy_title">Ваша подписанная копия</string>
     <string name="visit_refused_title">Здесь подписать нельзя</string>
     <string name="scan_again">Сканировать снова</string>
+    <string name="home_documents">Мои документы</string>
+    <string name="home_documents_body">Всё, что вы подписали, со всеми подписями</string>
+    <string name="documents_empty">Здесь появятся документы, которые вы подписали. Когда к вам придёт копия с новыми подписями, по QR-коду или открытая в приложении, она заменит прежнюю.</string>
+    <string name="documents_signed_on">Вы подписали %1$s</string>
+    <string name="status_in_person">Идёт подписание при встрече</string>
+    <string name="status_waiting">Ждёт итоговой копии</string>
+    <string name="status_everyone">Все подписали</string>
+    <string name="documents_more">+%1$d</string>
+    <string name="remove_document">Удалить из «Моих документов»</string>
+    <string name="remove_document_title">Удалить этот документ?</string>
+    <string name="remove_document_body">Он удалится только с этого телефона. Отправленные копии останутся у получателей.</string>
 </resources>

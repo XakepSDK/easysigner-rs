@@ -81,6 +81,9 @@ pub struct Outcome {
     /// The lawyer's certificate (DER), to keep for [`Signer::with_lawyer`].
     pub lawyer_cert: Vec<u8>,
     pub warnings: Vec<String>,
+    /// The new signature's [`crate::report::SignerReport::signature_id`]: it finds this
+    /// signature in the final copy, however that copy arrives.
+    pub signature_id: String,
 }
 
 impl Signer {
@@ -319,6 +322,11 @@ impl Signer {
             })?;
             sign::timestamp(&mut sd, url, key, env, &mut r)?;
         }
+        let signature_id = sd
+            .signers
+            .first()
+            .map(|si| crate::report::signature_id(&si.signature))
+            .unwrap_or_default();
         self.send(&Msg::Signature { cms: sd.encode()? })?;
         match self.recv()? {
             Msg::Ack { ack, cms } => {
@@ -337,6 +345,7 @@ impl Signer {
                     ack,
                     lawyer_cert: p.terms.lawyer_cert.clone(),
                     warnings: r.warnings,
+                    signature_id,
                 })
             }
             Msg::Refuse { why } => Err(Error::new(why)),

@@ -1,6 +1,7 @@
 #!/bin/sh
-# Screenshots of signing in person, two phones side by side (docs/in-person-signing.md):
-# the app's screens drawn by Robolectric (apps/android/compose/src/screenshots, InPersonScreenshots)
+# Screenshots of signing in person and My documents, two phones side by side
+# (docs/in-person-signing.md, docs/documents.md):
+# the app's screens drawn by Robolectric (apps/android/compose/src/screenshots, *Screenshots)
 # over the core built for this machine, against the fake NCA servers. PNGs go to $1
 # (default target/screenshots).
 #
@@ -25,6 +26,6 @@ sleep 1
 
 # shellcheck disable=SC2086
 "$GRADLE" -q -p apps/android ${KZSIGNER_GRADLE_ARGS:-} --no-daemon --console=plain :compose:testDebugUnitTest \
-    --tests 'kz.kzsigner.InPersonScreenshots' \
+    --tests 'kz.kzsigner.*Screenshots' \
     -Pkzsigner.screenshots="$OUT" -Pkzsigner.ffiKotlin="$(pwd)/target/uniffi-kotlin"
 ls "$OUT"

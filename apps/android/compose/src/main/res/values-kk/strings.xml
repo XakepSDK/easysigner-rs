@@ -272,4 +272,15 @@
     <string name="visit_copy_title">Қол қойылған көшірмеңіз</string>
     <string name="visit_refused_title">Мұнда қол қою мүмкін емес</string>
     <string name="scan_again">Қайта сканерлеу</string>
+    <string name="home_documents">Менің құжаттарым</string>
+    <string name="home_documents_body">Сіз қол қойғанның бәрі, барлық қолтаңбасымен</string>
+    <string name="documents_empty">Сіз қол қойған құжаттар осында шығады. Қолтаңбалары көбірек көшірме QR-код арқылы келсе немесе қолданбада ашылса, ол бұрынғысының орнын алады.</string>
+    <string name="documents_signed_on">Сіз %1$s қол қойдыңыз</string>
+    <string name="status_in_person">Кездесуде қол қойылып жатыр</string>
+    <string name="status_waiting">Соңғы көшірмені күтуде</string>
+    <string name="status_everyone">Барлығы қол қойды</string>
+    <string name="documents_more">+%1$d</string>
+    <string name="remove_document">«Менің құжаттарымнан» өшіру</string>
+    <string name="remove_document_title">Бұл құжатты өшіру керек пе?</string>
+    <string name="remove_document_body">Ол тек осы телефоннан өшеді. Жіберілген көшірмелер алушыларда қалады.</string>
 </resources>

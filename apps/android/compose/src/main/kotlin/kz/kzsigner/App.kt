@@ -29,6 +29,7 @@ import kz.kzsigner.ui.CantSignScreen
 import kz.kzsigner.ui.Center
 import kz.kzsigner.ui.CheckDetailsScreen
 import kz.kzsigner.ui.CheckScreen
+import kz.kzsigner.ui.DocumentsScreen
 import kz.kzsigner.ui.HomeScreen
 import kz.kzsigner.ui.InPersonScreen
 import kz.kzsigner.ui.KeysScreen
@@ -55,6 +56,7 @@ private object Route {
     const val IN_PERSON = "in-person"
     const val MEET = "meet"
     const val VISIT = "visit"
+    const val DOCUMENTS = "documents"
 }
 
 /** Starts over at [route], with nothing to go back to. */
@@ -124,7 +126,24 @@ fun App(model: AppModel, finish: () -> Unit) {
                     nav.navigate(if (hasKeys || keys.hidden) Route.KEYS else Route.ADD)
                 },
                 onAddKey = { nav.navigate(Route.ADD) },
-                onInPerson = { nav.navigate(if (hasKeys) Route.IN_PERSON else Route.ADD) }
+                onInPerson = { nav.navigate(if (hasKeys) Route.IN_PERSON else Route.ADD) },
+                onDocuments = { nav.navigate(Route.DOCUMENTS) }
+            )
+        }
+        composable(Route.DOCUMENTS) {
+            val context = LocalContext.current
+            val scope = rememberCoroutineScope()
+            val unreadable = stringResource(R.string.cant_read_file)
+            DocumentsScreen(
+                model.documents,
+                onBack = back,
+                onOpen = { d ->
+                    scope.launch {
+                        // the app then goes to Check with it (the LaunchedEffect above)
+                        if (!model.openSaved(d)) Toast.makeText(context, unreadable, Toast.LENGTH_LONG).show()
+                    }
+                },
+                onScan = { nav.navigate(if (hasKeys) Route.IN_PERSON else Route.ADD) }
             )
         }
         composable(Route.IN_PERSON) {

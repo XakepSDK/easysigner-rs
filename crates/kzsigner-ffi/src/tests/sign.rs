@@ -69,7 +69,7 @@ pub(super) fn carol(test: &str, g: &Arc<SoftwareGuard>) -> (Arc<Vault>, String) 
     (v, id)
 }
 
-fn sign(
+pub(super) fn sign(
     v: &Vault,
     nca: &Arc<Nca>,
     id: &str,

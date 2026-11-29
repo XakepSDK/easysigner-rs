@@ -16,9 +16,14 @@ class DocFile(val name: String, val bytes: ByteArray, val info: Doc)
 /**
  * The signing flow's state: the document, its signed copy, and the steps around adding the key
  * that signing needs. [io] runs the core's calls; [keys] is null until the vault is read (or when
- * it can't be).
+ * it can't be); [kept] puts each signed copy in My documents.
  */
-class SignFlow(private val docs: Documents, private val io: CoroutineContext, private val keys: () -> KeyStore?) {
+class SignFlow(
+    private val docs: Documents,
+    private val io: CoroutineContext,
+    private val kept: suspend (name: String, bytes: ByteArray) -> Unit = { _, _ -> },
+    private val keys: () -> KeyStore?
+) {
     /** The document being signed: shared to the app, opened with it, or chosen on Home. */
     var document by mutableStateOf<DocFile?>(null)
         private set
@@ -64,6 +69,7 @@ class SignFlow(private val docs: Documents, private val io: CoroutineContext, pr
         val d = document ?: throw SignException.Failed("no document")
         val s = withContext(io) { k.sign(keyId, d.name, d.bytes, password, prompt, lang) }
         signed = s
+        kept(s.name, s.bytes)
         return s
     }
 }

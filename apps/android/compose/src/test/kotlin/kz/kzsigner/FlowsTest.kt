@@ -84,6 +84,7 @@ class CheckFlowTest {
         assertEquals(listOf("check a.cms 2 null kk"), docs.asked)
         assertEquals("a.cms", f.result?.documentName)
 
+        assertNull("not from My documents", f.file?.saved)
         assertTrue(f.addOriginal(byteArrayOf(9, 9, 9)))
         assertNull("checked anew", f.result)
         assertEquals("a.cms", f.file?.name)
@@ -127,6 +128,15 @@ class CheckFlowTest {
     }
 
     @Test
+    fun aKeptDocumentKeepsItsRow() {
+        val f = CheckFlow(FakeDocuments(), EmptyCoroutineContext)
+        f.start("k.cms", byteArrayOf(1), saved = "row1")
+        assertEquals("row1", f.file?.saved)
+        assertTrue(f.addOriginal(byteArrayOf(2)))
+        assertEquals("row1", f.file?.saved)
+    }
+
+    @Test
     fun quietlyLeavesTheScreenAlone() = runBlocking {
         val docs = FakeDocuments()
         val f = CheckFlow(docs, EmptyCoroutineContext)
@@ -156,6 +166,15 @@ class SignFlowTest {
         f.close()
         assertNull(f.document)
         assertNull(f.signed)
+    }
+
+    @Test
+    fun eachSignedCopyGoesToMyDocuments() = runBlocking {
+        val kept = mutableListOf<String>()
+        val f = SignFlow(FakeDocuments(), EmptyCoroutineContext, { name, bytes -> kept += "$name ${bytes.size}" }) { FakeKeys() }
+        f.open("a.pdf", byteArrayOf(1, 2, 3), doc())
+        f.sign("k1", null, prompt, "en")
+        assertEquals(listOf("a.pdf.cms 4"), kept)
     }
 
     @Test

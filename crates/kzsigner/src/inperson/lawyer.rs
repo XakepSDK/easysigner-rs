@@ -138,6 +138,11 @@ impl Lawyer {
     }
 
     /// Who signed, in order.
+    /// The document's id for this session (the requests' and acks' `doc_id`).
+    pub fn doc_id(&self) -> [u8; 32] {
+        self.doc_id
+    }
+
     pub fn signers(&self) -> &[Signed] {
         &self.signed
     }

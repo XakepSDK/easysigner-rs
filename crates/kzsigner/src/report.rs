@@ -42,6 +42,9 @@ pub struct SignerReport {
     pub revocation_source: Option<Source>,
     pub warnings: Vec<String>,
     pub cert_der: Option<Vec<u8>>,
+    /// The SHA-256 of the signature value, in hex: tells one signature from another across
+    /// copies of a file (the app's My documents).
+    pub signature_id: Option<String>,
     /// The ETSI baseline level the signature reaches.
     pub level: Option<Baseline>,
     /// The signature's archive timestamps (CAdES archive-time-stamp-v3, or PDF document
@@ -170,6 +173,11 @@ pub enum Reason {
     Damaged,
     /// The CA did not answer whether the key was valid.
     NotConfirmed,
+}
+
+/// [`SignerReport::signature_id`] of a signature value.
+pub fn signature_id(value: &[u8]) -> String {
+    crate::hex(&crate::gost::sha256(value))
 }
 
 impl SignerReport {

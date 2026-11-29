@@ -17,13 +17,21 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -156,7 +164,11 @@ fun CheckScreen(model: AppModel, onBack: () -> Unit, onDetails: () -> Unit, onRe
             onBack,
             buttons = {
                 if (c.document != null) MainButton(stringResource(R.string.open_document), open)
-                if (canSign) SecondButton(stringResource(R.string.add_my_signature), signIt)
+                if (file.saved != null) {
+                    SecondButton(stringResource(R.string.send)) { Files.send(context, file.name, file.bytes) }
+                } else if (canSign) {
+                    SecondButton(stringResource(R.string.add_my_signature), signIt)
+                }
             }
         ) {
             val n = c.signers.size
@@ -178,11 +190,18 @@ fun CheckScreen(model: AppModel, onBack: () -> Unit, onDetails: () -> Unit, onRe
                 }
             }
             DetailsLink(onDetails)
+            file.saved?.let { RemoveSaved(model, it, onBack) }
         }
 
         Verdict.INVALID -> Screen(
             onBack,
-            buttons = { SecondButton(stringResource(R.string.check_another), onAnother) }
+            buttons = {
+                if (file.saved != null) {
+                    SecondButton(stringResource(R.string.send)) { Files.send(context, file.name, file.bytes) }
+                } else {
+                    SecondButton(stringResource(R.string.check_another), onAnother)
+                }
+            }
         ) {
             val bad = c.signers.firstOrNull { !it.valid && it.reason != Reason.NOT_CONFIRMED } ?: c.signers.firstOrNull()
             Outcome(
@@ -194,6 +213,7 @@ fun CheckScreen(model: AppModel, onBack: () -> Unit, onDetails: () -> Unit, onRe
             Grey(stringResource(reasonNext(bad?.reason)))
             if (c.signers.size > 1) SignerList(c, showState = true)
             DetailsLink(onDetails)
+            file.saved?.let { RemoveSaved(model, it, onBack) }
         }
 
         Verdict.UNKNOWN -> Screen(
@@ -204,6 +224,48 @@ fun CheckScreen(model: AppModel, onBack: () -> Unit, onDetails: () -> Unit, onRe
             Grey(stringResource(R.string.unknown_next))
             if (c.signers.size > 1) SignerList(c, showState = true)
             DetailsLink(onDetails)
+            file.saved?.let { RemoveSaved(model, it, onBack) }
+        }
+    }
+}
+
+/** Remove from My documents, with a sheet to confirm; [onRemoved] once it is gone. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RemoveSaved(model: AppModel, id: String, onRemoved: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var asking by remember { mutableStateOf(false) }
+    TextButton(
+        onClick = { asking = true },
+        shape = RoundedCornerShape(8.dp),
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(0.dp)
+    ) {
+        Text(stringResource(R.string.remove_document), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyLarge)
+    }
+    if (!asking) return
+    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(onDismissRequest = { asking = false }, sheetState = sheet, containerColor = MaterialTheme.colorScheme.surface) {
+        Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Text(
+                stringResource(R.string.remove_document_title),
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.SemiBold
+            )
+            Body(stringResource(R.string.remove_document_body))
+            MainButton(stringResource(R.string.remove), {
+                scope.launch {
+                    model.documents.remove(id)
+                    sheet.hide()
+                    asking = false
+                    onRemoved()
+                }
+            }, danger = true)
+            SecondButton(stringResource(R.string.keep)) {
+                scope.launch {
+                    sheet.hide()
+                    asking = false
+                }
+            }
         }
     }
 }
